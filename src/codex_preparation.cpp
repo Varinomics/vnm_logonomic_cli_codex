@@ -4,6 +4,7 @@
 #include "codex_conversation.h"
 #include "codex_conversation_source.h"
 #include "codex_launcher.h"
+#include "codex_model_source.h"
 #include "codex_startup_probe.h"
 #include "codex_session_wake.h"
 #include "codex_resume_record.h"
@@ -159,9 +160,8 @@ std::vector<std::pair<std::string, std::string>> launch_environment(
     return environment;
 }
 
-// Detects the positional PROMPT of Codex's interactive session: its help
-// states the usage `codex [OPTIONS] [PROMPT]` when its parser takes one.
-bool takes_initial_prompt(
+// Codex advertises a positional PROMPT in its native interactive help.
+std::optional<std::string> initial_prompt_failure(
     const Verified_launch&                                  launch,
     const std::vector<std::pair<std::string, std::string>>& environment,
     std::string_view                                        working_directory,
@@ -169,8 +169,14 @@ bool takes_initial_prompt(
 {
     std::vector<std::string> argv(launch.argv.begin(), launch.argv.begin() + launch.prefix_size);
     argv.push_back("--help");
-    const auto output = run_probe(argv, environment, working_directory, 3000, context);
-    return output && output->output.find("[PROMPT]") != std::string::npos;
+    bool timed_out = false;
+    const auto output = probe_cli_options(argv, environment, working_directory, context, &timed_out);
+    if (timed_out) return "The Codex help check (--help) timed out while checking initial prompt support.";
+    if (!output) return "Logonomic could not run the Codex help check (--help) to verify initial prompt support.";
+    if (output->output.find("[PROMPT]") == std::string::npos) {
+        return "This Codex does not take an initial prompt for an interactive session.";
+    }
+    return std::nullopt;
 }
 
 // Codex submits its positional PROMPT as the first user message of a new
@@ -220,26 +226,33 @@ void prepare_interactive(addon::Invocation_context& context)
         return;
     }
     auto launch = verified_launch(request->launcher, request->launcher_argv,
-        request->launch_environment->effective_environment, request->working_directory, false, context);
+        request->launch_environment->effective_environment, request->working_directory, false, context, &failure);
     if (!launch) {
-        if (prompt && !context.cancel_requested()) {
-            refuse_initial_prompt(context, "Codex cannot be prepared from this launcher.");
-            return;
+        if (context.cancel_requested()) {
+            if (failure.reason_code == addon::reason::k_launcher_version_cancelled) {
+                context.fail(addon::Result_status::CANCELLED, failure.reason_code, failure.detail);
+            }
+            else {
+                context.fail(addon::Result_status::CANCELLED, "cancelled");
+            }
         }
-        context.fail(context.cancel_requested() ? addon::Result_status::CANCELLED : addon::Result_status::UNAVAILABLE,
-            context.cancel_requested() ? "cancelled" : "launcher_program_unavailable");
+        else if (prompt) {
+            refuse_initial_prompt(context, failure.detail);
+        }
+        else {
+            context.fail(addon::Result_status::UNAVAILABLE, failure.reason_code, failure.detail);
+        }
         return;
     }
-    if (prompt && !takes_initial_prompt(*launch,
+    if (prompt) {
+        const auto error = initial_prompt_failure(*launch,
             launch_environment(request->launch_environment->effective_environment, *launch, profile->profile_path),
-            request->working_directory, context))
-    {
-        if (context.cancel_requested()) {
-            context.fail(addon::Result_status::CANCELLED, "cancelled");
+            request->working_directory, context);
+        if (error) {
+            if (context.cancel_requested()) context.fail(addon::Result_status::CANCELLED, "cancelled");
+            else refuse_initial_prompt(context, *error);
             return;
         }
-        refuse_initial_prompt(context, "This Codex does not take an initial prompt for an interactive session.");
-        return;
     }
     auto native_preparation = prepare_native_launch(*launch,
         launch_environment(request->launch_environment->effective_environment, *launch, profile->profile_path),
@@ -252,6 +265,12 @@ void prepare_interactive(addon::Invocation_context& context)
     addon::Launch_patch patch;
     patch.set             = launch->environment;
     patch.set.emplace_back("CODEX_HOME", profile->profile_path);
+    if (auto path = model_source_path()) {
+        patch.set.emplace_back(k_model_source_environment, std::move(*path));
+    }
+    else {
+        patch.unset.emplace_back(k_model_source_environment);
+    }
     patch.argv            = launch->argv;
     patch.profile_storage = request->profile_storage;
     patch.account_context = request->account_context;
@@ -275,6 +294,12 @@ void prepare_interactive(addon::Invocation_context& context)
     if (prompt && !addon::validate_launch_patch(patch, {}, {}, &failure)) {
         refuse_initial_prompt(context,
             "The launch with the initial prompt is not a valid replacement: " + failure.detail);
+        return;
+    }
+    // Native configuration is optional, so its interrupted probe can still
+    // leave a valid patch. Cancellation withdraws the whole launch.
+    if (context.cancel_requested()) {
+        context.fail(addon::Result_status::CANCELLED, "cancelled");
         return;
     }
     context.succeed(addon::encode_launch_patch(patch, 3));
@@ -426,6 +451,7 @@ void prepare_resume(addon::Invocation_context& context)
     result.process.stdin_behavior = addon::Stdin_behavior::INHERIT;
     result.patch.set = launch->environment;
     result.patch.set.emplace_back("CODEX_HOME", profile->profile_path);
+    result.patch.unset.emplace_back(k_model_source_environment);
     std::string authorization = request->startup_observer->authorization;
     std::string encoded;
     for (const char character : authorization) encoded += character == ' ' ? "%20" : std::string(1, character);
@@ -597,7 +623,7 @@ Review_preparation_status prepare_review_arguments(
         request.context.launch_environment->effective_environment, launch, profile_path);
     auto probe = arguments;
     probe.insert(probe.end(), {"exec", "--help"});
-    const auto help = run_probe(probe, environment, request.context.working_directory, 3000, context);
+    const auto help = probe_cli_options(probe, environment, request.context.working_directory, context);
     if (!help || help->output.find("--sandbox") == std::string::npos ||
         help->output.find("read-only") == std::string::npos || help->output.find("--ignore-rules") == std::string::npos)
     {

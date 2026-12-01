@@ -55,8 +55,12 @@ public:
     bool done = false;
     std::string failure_detail;
     std::optional<std::chrono::steady_clock::time_point> cancel_at;
+    fs::path cancel_when_created;
     const addon::Invoke_request& request() const override { return input; }
-    bool cancel_requested() const override { return cancel_at && std::chrono::steady_clock::now() >= *cancel_at; }
+    bool cancel_requested() const override {
+        return (cancel_at && std::chrono::steady_clock::now() >= *cancel_at) ||
+            (!cancel_when_created.empty() && fs::exists(cancel_when_created));
+    }
     bool wait_for_cancel(int timeout) override { std::this_thread::sleep_for(std::chrono::milliseconds(timeout)); return false; }
     void report_progress(std::uint64_t, std::optional<std::uint64_t>, std::string) override {}
     void succeed(addon::Json_value value) override { succeeded = true; done = true; output = std::move(value); }
@@ -77,9 +81,10 @@ void require_root_configuration(const std::vector<std::string>& arguments)
 }
 
 // One launch-preparation@3 prepare through the production dispatch.
-void prepare_launch(Context& context, const addon::Prepare_request& request)
+void prepare_launch(Context& context, const addon::Prepare_request& request,
+    int deadline_ms = addon::limits::k_launch_prepare_deadline_ms)
 {
-    context.input = {"interactive", {"launch-preparation", 3}, "prepare", addon::encode_prepare_request(request, 3)};
+    context.input = {"interactive", {"launch-preparation", 3}, "prepare", addon::encode_prepare_request(request, 3), deadline_ms};
     codex::handle_preparation(context);
 }
 
@@ -661,9 +666,8 @@ void initial_prompt_launches(
     require_refusal(absent, text, brief, "An unverified Codex program cannot carry the initial prompt");
     Context unverified;
     prepare_launch(unverified, absent);
-    require(!unverified.succeeded && unverified.output.is_string() &&
-        unverified.output.as_string() == addon::reason::k_launcher_program_unavailable,
-        "An unverified launch without an initial prompt keeps its refusal");
+    require(!unverified.succeeded && unverified.output == addon::Json_value("launcher_program_not_found"),
+        "An absent executable must be reported before starting the session");
 
     // Launcher options that fill the argument bounds: the launch fits without
     // the prompt and exceeds them with it. The launcher record's own bound
@@ -925,6 +929,14 @@ int main(int argc, char** argv)
         account.adapter_account_key = codex::profile_account_key(utf8(root));
         account.profile_path        = utf8(root);
         prepare.account_context     = account;
+        auto interrupted = prepare;
+        Context cancelled_configuration;
+        cancelled_configuration.cancel_when_created = root / "cancel-config-read.jsonl";
+        interrupted.launch_environment->effective_environment.set("CODEX_FIXTURE_WAKE_LOG",
+            addon::Json_value(utf8(cancelled_configuration.cancel_when_created)));
+        prepare_launch(cancelled_configuration, interrupted);
+        require(!cancelled_configuration.succeeded && cancelled_configuration.output == addon::Json_value("cancelled"),
+            "Cancellation during native configuration must withdraw the launch");
         title_configuration_launches(prepare, root);
         identity_title_launches(prepare, root);
         title_configuration_bounds(prepare);
@@ -987,6 +999,32 @@ int main(int argc, char** argv)
             utf8(root / "npm pet installation" / "node_modules" / "@imakris" / "codex-pet" / "bin" / "codex.js"),
         };
         codex_invocation_launches(npm_pet, npm_pet_prefix, probe_environment, root, false);
+        auto cold = through_powershell(npm_pet);
+        cold.launch_environment->effective_environment.set("CODEX_FIXTURE_SLOW_CLI_START", addon::Json_value("1"));
+        auto missing = cold;
+        missing.launch_environment->effective_environment.set("PATH", addon::Json_value(utf8(root / "empty-path")));
+        Context missing_call;
+        prepare_launch(missing_call, missing);
+        require(missing_call.output == addon::Json_value("launcher_program_not_found") &&
+            missing_call.failure_detail.find("codex-pet") != std::string::npos,
+            "An absent executable must identify the saved launcher in the failure message");
+        Context short_call;
+        prepare_launch(short_call, cold, 100);
+        require(short_call.output == addon::Json_value("launcher_version_timeout") &&
+            short_call.failure_detail.find("--version") != std::string::npos,
+            "An expired native version check must explain the timeout");
+        cold.initial_prompt = addon::Initial_prompt_request{"Read the brief.", utf8(root / "brief.md")};
+        Context cold_call;
+        prepare_launch(cold_call, cold);
+        const auto cold_patch = addon::decode_launch_patch(cold_call.output, &failure, 3);
+        require(cold_call.succeeded && cold_patch &&
+            addon::validate_initial_prompt_acknowledgment(cold.initial_prompt, *cold_patch, &failure),
+            "Slow native version and help checks must prepare the saved npm launcher within the host budget");
+        Context short_help;
+        prepare_launch(short_help, cold, 100);
+        require(short_help.output == addon::Json_value(addon::reason::k_initial_prompt_unavailable) &&
+            short_help.failure_detail.find("--help) timed out") != std::string::npos,
+            "A timed-out help check after version verification must explain why prompt support is unknown");
         addon::Discover_request npm_discovery;
         npm_discovery.platform_id = environment.platform_id;
         npm_discovery.ambient_environment = npm_pet.launch_environment->effective_environment;
