@@ -66,7 +66,6 @@ std::vector<logonomic::cli_addon::Launcher_candidate> discover_launchers(
     const logonomic::cli_addon::Discover_request& request,
     Codex_profile_discovery_stats* out_profile_stats);
 
-bool version_is_at_least(std::string_view version, int major, int minor, int patch);
 std::string parse_version_output(std::string_view output, std::string_view errors);
 
 // Probes only a native image or a verified Codex npm installation. Delegated

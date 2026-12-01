@@ -3,6 +3,7 @@
 #include "codex_launcher.h"
 #include "codex_resume_record.h"
 
+#include <logonomic_cli_addon/launcher_utilities.h>
 #include <logonomic_cli_addon/package_source.h>
 #include <logonomic_cli_addon/provider_event_diagnostic.h>
 
@@ -42,7 +43,7 @@ bool stable_title_version(std::string_view version)
 {
     const auto suffix = version.find_first_of("-+");
     return (suffix == std::string_view::npos || version[suffix] != '-') &&
-        version_is_at_least(version, 0, 167, 0);
+        addon::version_is_at_least(version, 0, 167, 0);
 }
 
 bool positive_decimal(const Json& value)
