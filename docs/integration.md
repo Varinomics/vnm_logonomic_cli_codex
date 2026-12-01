@@ -7,6 +7,19 @@ servers. Native executable and stock npm launcher chains are verified before
 interactive or delegated preparation. Package runners can be recognized without
 being admitted as interactive launch chains.
 
+The official npm installation can be selected through its global command or
+its project-local `node_modules/.bin` launcher. The add-on verifies the npm
+entry point, Node runtime, package versions and native platform binary.
+
+Codex profile IDs follow the native directory's case rules on Windows.
+Ordinary case-insensitive profiles retain their issued IDs. A saved account
+with its original profile path can still identify that exact directory after
+a case-sensitive lookup becomes available. Windows account discovery and
+history reads use the same directory children that Codex opens for an ordinary
+or namespace-prefixed profile selector, including names ending in a space or
+period. On POSIX a `CODEX_HOME` containing
+`..` after a directory symlink follows the same parent as the native CLI.
+
 ## Hooks and guidance
 
 Codex hooks carry session, turn, attention and subagent facts through the SDK's
@@ -69,9 +82,8 @@ native-store and unrelated configuration remain intact.
 Preparation and a ready process do not fabricate a confirmed cwd; the
 conversation's current directory stays unknown until Codex reports it.
 
-The declaration does not complete Codex's wider native selection/ownership work
-tracked in [#16](https://github.com/Varinomics/vnm_logonomic_cli_codex/issues/16)
-or the [host continuity tracker](https://github.com/Varinomics/logonomic/issues/257).
+Wider native selection and ownership work is tracked in the
+[Codex provider issue](https://github.com/Varinomics/vnm_logonomic_cli_codex/issues/16).
 
 Native qualification records the exact CLI and package revisions and verifies
 that a command with no per-command directory override runs in the working
@@ -187,8 +199,8 @@ and its relative order is preserved; an explicit empty list becomes activity
 alone when immediate identity is not negotiated. Without that qualified opt-in,
 an absent or null list keeps Codex's native default. Configuration files
 and unrelated TUI settings are unchanged. This preparation requires the existing
-native configuration probe (Codex 0.149.0 or newer); unsupported named profiles
-or a failed probe retain their original title configuration. Preparation also
+native configuration probe. Unsupported named profiles or a failed probe retain
+their original title configuration. Preparation also
 keeps the original title when the override would exceed the host's launch
 argument contract.
 
@@ -324,9 +336,9 @@ has exited.
 
 Authentication, quota, account discovery and per-turn usage scanning preserve the
 native integration's semantics. Historical account, resume and usage imports
-match the exact `codex` provider attribution. Lifecycle support requires Codex 0.146.0 or newer; delegated
-implementation requires 0.150.1 or newer. Version checks have no upper bound,
-and accepted protocol records still undergo structural and identity validation.
+match the exact `codex` provider attribution. The [launcher requirements](../README.md#use-with-logonomic)
+apply to lifecycle and structured execution. The provider validates the structure and
+identity of accepted protocol records.
 
 With `current-account@1` negotiated, authentication uses the selected launcher's
 native app-server in the existing authentication observation. The helper reads
@@ -358,9 +370,9 @@ sanitized observations, and the host owns cancellation, each observation deadlin
 and final retirement. Hosts without the shared capability also keep the separate
 quota and AUTH processes.
 
-## Delegated implementation permissions
+## Structured implementation permissions
 
-A delegated implementation runs as `codex <launcher options> exec`. Its sandbox
+A standalone or delegated implementation runs as `codex <launcher options> exec`. Its sandbox
 comes from the launcher's explicit sandbox flags, `--yolo`, configuration and
 profile under native precedence. Native `exec` cannot request human approval,
 so preparation refuses an explicit `--ask-for-approval on-request` instead of
@@ -377,6 +389,11 @@ needs a launcher or configuration that allows writes, for example
 `-c sandbox_mode="workspace-write"`. Without `--yolo`, `codex exec` runs only
 inside a Git repository, so preparation refuses another working directory with
 `untrusted_working_directory`.
+
+Standalone implementation and review use the frozen launcher, workspace and
+prompt. An explicit account selects its granted profile. With no account
+selection, the add-on resolves the profile from the frozen launch environment.
+Only delegated sessions receive task-control MCP servers.
 
 ## Delegated model selection and read-only review
 

@@ -3,13 +3,13 @@
 [![CI](https://github.com/Varinomics/vnm_logonomic_cli_codex/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Varinomics/vnm_logonomic_cli_codex/actions/workflows/ci.yml)
 
 Standalone C++20 provider package `logonomic.cli.codex` for Logonomic. It uses
-the public CLI add-on SDK without Qt or desktop-private headers. Codex itself
+the CLI add-on SDK without Qt or desktop-private headers. Codex itself
 is installed separately.
 
 The package recognizes Codex launchers and selected `CODEX_HOME` accounts,
 prepares interactive launches and exact resume, supplies authenticated hooks,
-and supports delegated implementation and read-only review, authentication,
-quota and per-turn usage.
+and supports standalone and delegated implementation and read-only review.
+It also reports authentication, quota and per-turn usage.
 
 ## Use with Logonomic
 
@@ -20,7 +20,7 @@ and reasoning effort for that invocation; read-only review constrains command
 execution and external tools. Native executable and stock npm launcher chains are
 verified before interactive or delegated preparation.
 
-Lifecycle support requires Codex 0.146.0 or newer; delegated implementation
+Lifecycle support requires Codex 0.146.0 or newer. Structured execution
 requires 0.150.1 or newer. These minimums are capability requirements, not an
 upper compatibility limit. Required native options and protocol records are
 still validated.
@@ -32,11 +32,15 @@ wake unavailability does not prevent ordinary launching.
 
 ## Build and reference
 
-The SDK dependency tracks Logonomic `master`.
+The [contributor guide](https://github.com/Varinomics/vnm_logonomic_cli_addon/blob/master/CONTRIBUTING.md) covers local package checks.
+Send provider pull requests to [the codex repository](https://github.com/Varinomics/vnm_logonomic_cli_codex/pulls).
+See the [repository license](LICENSE) for the terms covering Varinomics code.
+
+The provider uses the Windows SDK's winsqlite3 on Windows and SQLite3 development files
+on Linux and macOS. CMake uses installed toml++ headers or fetches them from upstream.
+The SDK dependency tracks `vnm_logonomic_cli_addon` on `master`.
 `LOGONOMIC_CLI_ADDON_SDK_SOURCE` can select an explicit local SDK for coordinated
-development. Build `codex_package` in a separate tree. Windows/Linux x86-64 and
-macOS ARM64 have separate package manifests; follow the build queue and
-platform toolchain policy.
+development. Build `codex_package` in a separate tree.
 
 - [Building and qualification](docs/building.md): package outputs, runtime
   export rules and focused CTest registrations.
@@ -44,7 +48,7 @@ platform toolchain policy.
   prompts, account observations and delegated permission posture.
 - [Usage evidence and caches](docs/usage.md): incremental scanning,
   reconciliation, provenance, optional session identity and progress.
-- [Public Logonomic CLI add-on SDK](https://github.com/Varinomics/Logonomic/tree/master/sdk/logonomic_cli_addon_sdk).
+- [Logonomic CLI add-on SDK](https://github.com/Varinomics/vnm_logonomic_cli_addon/tree/master/sdk/logonomic_cli_addon_sdk).
 
 ## Attribution
 

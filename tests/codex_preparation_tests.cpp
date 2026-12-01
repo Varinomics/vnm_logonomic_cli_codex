@@ -260,7 +260,14 @@ addon::Prepare_request through_powershell(addon::Prepare_request request)
     request.launcher.runner_key  = addon::k_runner_powershell;
     request.launcher.script_body = addon::base_name(utf8(program), addon::Launcher_whitespace::ASCII) + " --yolo";
     request.launcher_argv        = {"powershell", "-NoLogo", "-Command", request.launcher.script_body};
-    request.launch_environment->effective_environment.set("PATH", addon::Json_value(utf8(program.parent_path())));
+    auto path = utf8(program.parent_path());
+    auto& environment = request.launch_environment->effective_environment;
+    if (const auto* existing = environment.find("PATH"); existing && !existing->as_string().empty() && existing->as_string() != path) {
+        // A project-local npm shim still needs Node from the launcher's PATH.
+        path += request.launch_environment->platform_id.starts_with("windows-") ? ';' : ':';
+        path += existing->as_string();
+    }
+    environment.set("PATH", addon::Json_value(std::move(path)));
     return request;
 }
 
@@ -592,7 +599,11 @@ void initial_prompt_launches(
     for (const auto* launcher : launchers) {
         Context unprompted;
         prepare_launch(unprompted, *launcher);
-        require(unprompted.succeeded && !unprompted.output.find(addon::k_initial_prompt_member),
+        if (!unprompted.succeeded) {
+            throw std::runtime_error("Unprompted " + launcher->launcher.runner_key + " launcher " +
+                launcher->launcher.script_body + " failed: " + addon::serialize_json(unprompted.output));
+        }
+        require(!unprompted.output.find(addon::k_initial_prompt_member),
             "A launch without an initial prompt must not acknowledge one");
         for (const auto& text : texts) {
             auto request = *launcher;
@@ -749,21 +760,28 @@ addon::Prepare_request npm_launcher(const addon::Prepare_request& native, const 
     const auto directory = root / (pet ? "npm pet installation" : "npm installation");
     const auto package_name = pet ? "@imakris/codex-pet" : "@openai/codex";
     const auto package = directory / "node_modules" / package_name;
-    const auto platform = pet ? package : directory / "node_modules" / "@openai" / "codex-win32-x64";
 #ifdef _WIN32
-    const auto image = platform / "vendor" / "x86_64-pc-windows-msvc" / "bin" / "codex.exe";
-    const auto node = directory / "node.exe";
+    const std::string platform_name = "win32-x64";
+    const auto target = "x86_64-pc-windows-msvc";
 #elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
-    const auto image = platform / "vendor" / "aarch64-apple-darwin" / "bin" / "codex";
-    const auto node = directory / "node";
+    const std::string platform_name = "darwin-arm64";
+    const auto target = "aarch64-apple-darwin";
 #elif defined(__APPLE__)
-    const auto image = platform / "vendor" / "x86_64-apple-darwin" / "bin" / "codex";
-    const auto node = directory / "node";
+    const std::string platform_name = "darwin-x64";
+    const auto target = "x86_64-apple-darwin";
 #elif defined(__aarch64__)
-    const auto image = platform / "vendor" / "aarch64-unknown-linux-musl" / "bin" / "codex";
-    const auto node = directory / "node";
+    const std::string platform_name = "linux-arm64";
+    const auto target = "aarch64-unknown-linux-musl";
 #else
-    const auto image = platform / "vendor" / "x86_64-unknown-linux-musl" / "bin" / "codex";
+    const std::string platform_name = "linux-x64";
+    const auto target = "x86_64-unknown-linux-musl";
+#endif
+    const auto platform = pet ? package : directory / "node_modules" / "@openai" / ("codex-" + platform_name);
+#ifdef _WIN32
+    const auto image = platform / "vendor" / target / "bin" / "codex.exe";
+    const auto node = directory / "node.exe";
+#else
+    const auto image = platform / "vendor" / target / "bin" / "codex";
     const auto node = directory / "node";
 #endif
     fs::create_directories(package / "bin");
@@ -779,12 +797,18 @@ addon::Prepare_request npm_launcher(const addon::Prepare_request& native, const 
     };
 #ifdef _WIN32
     const std::string command_name = pet ? "codex-pet.cmd" : "codex.cmd";
-    write(directory / command_name, pet
-        ? "@echo off\r\n\"%~dp0node.exe\" \"%~dp0node_modules\\@imakris\\codex-pet\\bin\\codex.js\" %*\r\n"
-        :
-        "@echo off\r\n\"%~dp0node.exe\" \"%~dp0node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n");
+    const auto launch_directory = pet ? directory : directory / "node_modules/.bin";
+    fs::create_directories(launch_directory);
+    const auto entry = (package / "bin/codex.js").lexically_relative(launch_directory);
+    write(launch_directory / command_name,
+        "@ECHO off\nGOTO start\n:find_dp0\nSET dp0=%~dp0\nEXIT /b\n:start\nSETLOCAL\nCALL :find_dp0\n\n"
+        "IF EXIST \"%dp0%\\node.exe\" (\n  SET \"_prog=%dp0%\\node.exe\"\n) ELSE (\n  SET \"_prog=node\"\n"
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%\n)\n\n"
+        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\" +
+        utf8(entry) + "\" %*\n");
 #else
-    const std::string command_name = "codex-pet";
+    const auto& launch_directory = directory;
+    const std::string command_name = pet ? "codex-pet" : "codex";
     fs::create_symlink(package / "bin" / "codex.js", directory / command_name);
 #endif
     write(package / "bin" / "codex.js", "#!/usr/bin/env node\n// Verified npm entry point fixture.\n");
@@ -795,13 +819,14 @@ addon::Prepare_request npm_launcher(const addon::Prepare_request& native, const 
         ? "{\"name\":\"@imakris/codex-pet\",\"version\":\"0.150.1-pet.46.1\",\"bin\":{\"codex-pet\":\"bin/codex.js\"}}"
         :
         "{\"name\":\"@openai/codex\",\"version\":\"0.150.1\",\"bin\":{\"codex\":\"bin/codex.js\"},"
-            "\"optionalDependencies\":{\"@openai/codex-win32-x64\":\"npm:@openai/codex@0.150.1-win32-x64\"}}");
+            "\"optionalDependencies\":{\"@openai/codex-" + platform_name +
+            "\":\"npm:@openai/codex@0.150.1-" + platform_name + "\"}}");
     if (!pet) {
-        write(platform / "package.json", "{\"name\":\"@openai/codex\",\"version\":\"0.150.1-win32-x64\"}");
+        write(platform / "package.json", "{\"name\":\"@openai/codex\",\"version\":\"0.150.1-" + platform_name + "\"}");
     }
 
     auto request = native;
-    request.launcher_argv.front() = utf8(directory / command_name);
+    request.launcher_argv.front() = utf8(launch_directory / command_name);
     request.launch_environment->effective_environment.set("PATH", addon::Json_value(utf8(directory)));
     return request;
 }
@@ -866,10 +891,11 @@ int main(int argc, char** argv)
             Context probe;
             require(!codex::run_probe({utf8(root / "absent-cli")}, probe_environment, utf8(root), 1000, probe),
                 "Missing probe executable unexpectedly spawned");
-            const auto result = codex::run_probe({argv[1], "--version"}, probe_environment, utf8(root), 1000, probe);
-            require(result && (result->output == "codex-cli 0.150.1\n" ||
-                result->output == "codex-cli 0.150.1\r\n"),
-                "Probe custody admission leaked after failed spawn or child reaping");
+            const auto result = codex::run_probe({argv[1], "--version"}, probe_environment, utf8(root), 3000, probe);
+            if (!result || (result->output != "codex-cli 0.150.1\n" && result->output != "codex-cli 0.150.1\r\n")) {
+                throw std::runtime_error("Custody version probe " + std::to_string(attempt + 1) +
+                    " of 64 failed: " + (result ? result->output : "no process result"));
+            }
         }
 #ifndef _WIN32
         Context inherited;
@@ -952,14 +978,16 @@ int main(int argc, char** argv)
         pet.launcher_argv.front() = utf8(pet_program);
         const std::vector<std::string> pet_prefix{utf8(pet_program)};
         codex_invocation_launches(pet, pet_prefix, probe_environment, root, false);
-#ifdef _WIN32
         const auto npm = npm_launcher(prepare, root);
         const std::vector<std::string> npm_prefix{
+#ifdef _WIN32
             utf8(root / "npm installation" / "node.exe"),
+#else
+            utf8(root / "npm installation" / "node"),
+#endif
             utf8(root / "npm installation" / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"),
         };
         codex_invocation_launches(npm, npm_prefix, probe_environment, root);
-#endif
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
         const auto npm_pet = npm_launcher(pet, root, true);
         const std::vector<std::string> npm_pet_prefix{
@@ -1237,6 +1265,52 @@ int main(int argc, char** argv)
         review.context.launcher_argv = review_launcher.launcher_argv;
         review.context.launch_environment->effective_environment.set("CODEX_FIXTURE_CONFIGURATION",
             addon::Json_value(R"({"mcp_servers":{"external-server":{"enabled":true,"token":"private-canary"}}})"));
+        for (const auto* source : {&plain, &review}) {
+            addon::Structured_prepare_request request{source->purpose, source->context, "Review or implement.\nSecond line."};
+            request.context.profile_storage = addon::Profile_storage_context{1, utf8(root)};
+            Context standalone;
+            standalone.input = {"standalone", {"structured-session", 3}, "prepare",
+                addon::encode_structured_prepare_request(request)};
+            codex::handle_preparation(standalone);
+            const auto spec = addon::decode_structured_prepare_result(standalone.output, &failure);
+            require(standalone.succeeded && spec && addon::validate_structured_process_proposal(spec->process, &failure) &&
+                spec->process.stdin_payload == request.prompt && spec->inspection.incremental &&
+                !spec->inspection.protocol_state.empty() && spec->account_context && spec->profile_storage &&
+                spec->profile_storage->root == utf8(root) &&
+                addon::encode_account_context(*spec->account_context) == addon::encode_account_context(*request.context.account_context),
+                "Standalone preparation binds the selected context, exact prompt and incremental inspection");
+            const auto& arguments = spec->process.argv;
+            require(std::none_of(arguments.begin(), arguments.end(), [](const auto& argument) {
+                return argument.find("mcp_servers.logonomic_") != argument.npos;
+            }), "A standalone process must not receive Task servers");
+            const bool is_review = source->purpose == addon::Structured_purpose::READ_ONLY_REVIEW;
+            require((std::find(arguments.begin(), arguments.end(), "--ignore-rules") != arguments.end()) == is_review &&
+                (!is_review || std::find(arguments.begin(), arguments.end(), "mcp_servers.external-server.enabled=false") != arguments.end()),
+                "Standalone review verifies its read-only ceiling and disables external servers");
+            Context cancelled;
+            cancelled.cancel_at = std::chrono::steady_clock::now();
+            cancelled.input = standalone.input;
+            codex::handle_preparation(cancelled);
+            require(!cancelled.succeeded && cancelled.output == addon::Json_value("cancelled"),
+                "Cancelled standalone preparation cannot publish a process");
+            request.context.account_context.reset();
+            request.context.launch_environment->effective_environment.set("CODEX_HOME", addon::Json_value("."));
+            standalone.input.payload = addon::encode_structured_prepare_request(request);
+            codex::handle_preparation(standalone);
+            const auto unselected = addon::decode_structured_prepare_result(standalone.output, &failure);
+            require(standalone.succeeded && unselected && !unselected->account_context &&
+                std::any_of(unselected->process.environment.begin(), unselected->process.environment.end(), [&](const auto& entry) {
+                    return entry.first == "CODEX_HOME" && fs::equivalent(addon::path_from_utf8(entry.second),
+                        addon::path_from_utf8(request.context.working_directory));
+                }), "An unselected standalone request resolves the frozen profile relative to its workspace");
+            request.context.account_context = source->context.account_context;
+            request.context.account_context->adapter_account_key = "foreign-key";
+            Context foreign;
+            foreign.input = {"foreign", {"structured-session", 3}, "prepare", addon::encode_structured_prepare_request(request)};
+            codex::handle_preparation(foreign);
+            require(!foreign.succeeded && foreign.output == addon::Json_value("account_context_mismatch"),
+                "An invalid account grant must not fall back to the frozen profile");
+        }
         Context reviewed;
         reviewed.input = {"review", {"delegated-session", 3}, "prepare",
             addon::encode_delegated_prepare_request(review)};
@@ -1264,6 +1338,8 @@ int main(int argc, char** argv)
         auto complete_review = review;
 #ifdef _WIN32
         const auto complete_launcher = with_arguments(npm, {"-c", "approval_policy=\"on-request\"", "-anever"});
+        complete_review.context.launch_environment->effective_environment.set(
+            "PATH", *npm.launch_environment->effective_environment.find("PATH"));
 #else
         const auto complete_launcher = with_arguments(prepare, {"-c", "approval_policy=\"on-request\"", "-anever"});
 #endif
@@ -1288,7 +1364,11 @@ int main(int argc, char** argv)
                 addon::encode_delegated_prepare_request(request)};
             codex::handle_preparation(prepared);
             const auto result = addon::decode_delegated_prepare_result(prepared.output, &failure);
-            require(prepared.succeeded && result && result->process.argv.size() <= addon::limits::k_max_argv_entries &&
+            if (!prepared.succeeded || !result) {
+                throw std::runtime_error("Full delegation preparation failed: " +
+                    (prepared.succeeded ? failure.detail : addon::serialize_json(prepared.output)));
+            }
+            require(result->process.argv.size() <= addon::limits::k_max_argv_entries &&
                 addon::validate_structured_process_proposal(result->process, &failure) &&
                 result->model_selection == request.model_selection &&
                 result->acknowledgment.server_ids == std::vector<std::string>{"coordination", "delegation"},
@@ -1610,12 +1690,11 @@ int main(int argc, char** argv)
         pet_resume.context.launcher      = pet.launcher;
         pet_resume.context.launcher_argv = pet.launcher_argv;
         codex_invocation_resume(pet_resume, pet_prefix);
-#ifdef _WIN32
         auto npm_resume = resume;
         npm_resume.context.launcher      = npm.launcher;
         npm_resume.context.launcher_argv = npm.launcher_argv;
+        npm_resume.context.launch_environment = npm.launch_environment;
         codex_invocation_resume(npm_resume, npm_prefix);
-#endif
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
         auto npm_pet_resume = resume;
         npm_pet_resume.context.launcher      = npm_pet.launcher;

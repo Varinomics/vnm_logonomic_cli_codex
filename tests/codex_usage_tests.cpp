@@ -2,6 +2,7 @@
 #include "codex_usage.h"
 #include "codex_usage_records.h"
 #include "codex_accounts.h"
+#include <logonomic_cli_addon/accounts.h>
 #include <logonomic_cli_addon/host_simulator.h>
 #include <logonomic_cli_addon/package_source.h>
 #include <logonomic_cli_addon/sha256.h>
@@ -151,8 +152,40 @@ void reducer_keeps_turn_deltas_resets_and_fork_baselines(const fs::path& path)
         records[0].usage.input.coverage->covered_records == 0 && records[0].usage.input.coverage->total_records == 1 &&
         records[0].usage.input.coverage->support == addon::Usage_support::UNKNOWN,
         "missing intermediate category remains unknown coverage rather than unsupported or a fabricated count");
-    check(records[0].usage.cache_creation.coverage->support == addon::Usage_support::UNSUPPORTED,
-        "cache creation retains the native unsupported category");
+    check(records[0].usage.cache_creation.applicable && !records[0].usage.cache_creation.value &&
+        records[0].usage.cache_creation.coverage->support == addon::Usage_support::UNKNOWN,
+        "older rollouts without a cache-write counter retain unknown coverage");
+}
+
+void reducer_accounts_for_native_cache_writes(const fs::path& path)
+{
+    // Codex 0.170.0 emitted these cumulative categories for one Responses turn.
+    // Both cache counts are already included in its 31 input tokens.
+    const auto native_categories =
+        R"(,"input_tokens":31,"output_tokens":4,"cached_input_tokens":6,"cache_write_input_tokens":9)";
+    const auto records = reduce(metadata("cache-writes") +
+        start("native") + tokens(35, native_categories) + complete("native") +
+        start("no-writes") + tokens(40, R"(,"cache_write_input_tokens":9)") + complete("no-writes") +
+        start("gap") + tokens(43) + tokens(45, R"(,"cache_write_input_tokens":13)") + complete("gap") +
+        start("restored") + tokens(50, R"(,"cache_write_input_tokens":15)") + complete("restored") +
+        start("reset") + tokens(5, R"(,"cache_write_input_tokens":1)") + complete("reset") +
+        start("reported-zero") + tokens(3, R"(,"cache_write_input_tokens":0)") + complete("reported-zero"), path);
+    check(records.size() == 6, "cache-write accounting preserves each completed turn");
+    const auto& native = records.front().usage;
+    check(native.total_tokens == 35 && native.input.value == 31 && native.output.value == 4 &&
+        native.cache_read.value == 6 && native.cache_creation.value == 9 &&
+        native.cache_creation.coverage->support == addon::Usage_support::SUPPORTED,
+        "reported cache writes contribute a breakdown without increasing the native total");
+    check(records[1].usage.cache_creation.value == 0 && records[1].usage.cache_creation.coverage->covered_records == 1,
+        "an unchanged reported cache-write counter establishes a known zero");
+    check(!records[2].usage.cache_creation.value &&
+        records[2].usage.cache_creation.coverage->support == addon::Usage_support::UNKNOWN,
+        "a missing intermediate counter cannot establish a cache-write amount");
+    check(records[3].usage.cache_creation.value == 2 && records[4].usage.cache_creation.value == 1,
+        "later continuous and reset native samples establish their own cache-write deltas");
+    check(records[5].usage.cache_creation.value == 0 &&
+        records[5].usage.cache_creation.coverage->support == addon::Usage_support::SUPPORTED,
+        "the native zero counter is covered");
 }
 
 void reducer_preserves_fork_turn_precision(const fs::path& path)
@@ -351,6 +384,164 @@ void select_cache(addon::Usage_scan_request& request, const fs::path& storage,
     request.snapshot_id.reset();
     request.cursor.reset();
     request.cache_selection = addon::Usage_cache_selection{std::move(accepted), addon::path_to_utf8(candidate)};
+}
+
+void selected_cache_preserves_previous_rollout_order(const fs::path& fixture)
+{
+    const auto profile = fixture / "rollout-order-profile";
+    const auto storage = fixture / "rollout-order-storage";
+    fs::create_directories(profile / "sessions");
+    fs::create_directory(storage);
+    const auto hash = [](std::string_view value) { return addon::to_hex(addon::Sha256::digest(value)); };
+    std::map<std::string, fs::path> paths;
+    std::vector<std::string> stable_order;
+    // Select a real prior ordering that differs from ordering by source alone.
+    // The absolute temporary root is part of each digest.
+    for (int index = 0; index < 100 && std::is_sorted(stable_order.begin(), stable_order.end()); ++index) {
+        const auto path = profile / "sessions" / ("rollout-order-" + std::to_string(index) + ".jsonl");
+        auto identity = addon::historical_account_profile_identity(path, path);
+        check(identity.has_value(), "derive the preexisting rollout key");
+#ifdef _WIN32
+        std::replace(identity->begin(), identity->end(), '\\', '/');
+#endif
+        paths.emplace(hash("profile-" + hash(*identity)), path);
+        stable_order.clear();
+        for (const auto& entry : paths) stable_order.push_back(hash(addon::path_to_utf8(entry.second)));
+    }
+    check(!std::is_sorted(stable_order.begin(), stable_order.end()), "exercise a changed rollout-key order");
+    int index = 0;
+    for (const auto& entry : paths) {
+        const auto session = "order-session-" + std::to_string(++index);
+        write(entry.second, metadata(session) + start("turn-a") + tokens(13) + complete("turn-a"));
+    }
+    addon::Usage_scan_request request;
+    request.mode = "incremental";
+    request.context.account_context = addon::Account_context{1, "order-account"};
+    select_cache(request, storage, "initial");
+    std::string error;
+    const auto scan = [&] { return codex::scan_usage(request, profile, storage, [] { return false; }, quiet_progress, &error); };
+    const auto initial = scan();
+    check(initial && initial->records.size() == paths.size(), "read one native turn per rollout");
+
+    const auto source = storage / "initial";
+    const auto historical = storage / "historical";
+    fs::create_directory(historical);
+    for (const auto* name : {"records", "snapshot"}) fs::copy_file(source / name, historical / name);
+    std::ifstream state_file(source / "cache-state", std::ios::binary);
+    std::string line;
+    std::getline(state_file, line);
+    auto state = addon::parse_json(line, {}, nullptr);
+    check(state.has_value(), "read the cache state");
+    state->erase("rollout_order");
+    write(historical / "cache-state", addon::serialize_json(*state) + '\n');
+    std::map<fs::path, std::string> metadata_by_path;
+    std::ifstream rollout_file(source / "rollouts", std::ios::binary);
+    while (std::getline(rollout_file, line)) {
+        const auto row = addon::parse_json(line, {}, nullptr);
+        check(row && row->find("source") && row->find("source")->is_string(), "read rollout metadata");
+        metadata_by_path.emplace(addon::path_from_utf8(row->find("source")->as_string()), line);
+    }
+    std::string old_lines;
+    for (const auto& entry : paths) old_lines += metadata_by_path.at(entry.second) + '\n';
+    write(historical / "rollouts", old_lines);
+    addon::Contract_failure failure;
+    const auto accepted = addon::seal_usage_cache_candidate(addon::path_to_utf8(historical),
+        addon::path_to_utf8(storage), request.context.account_context, initial->snapshot_id,
+        "codex-rollout-cache@3", [] { return false; }, &failure);
+    check(accepted.has_value(), "seal the genuine prior source order");
+#ifdef _WIN32
+    const auto alias = fixture / "ROLLOUT-ORDER-PROFILE";
+#else
+    const auto alias = fixture / "profile-alias";
+    fs::create_directory_symlink(profile, alias);
+#endif
+    std::error_code alias_error;
+    if (fs::equivalent(profile, alias, alias_error)) {
+        select_cache(request, storage, "aliased", accepted);
+        const auto rediscovered = codex::scan_usage(request, alias, storage,
+            [] { return false; }, quiet_progress, &error);
+        check(rediscovered && rediscovered->records.size() == paths.size(),
+            "a newly spelled account prefix does not duplicate the original native turns");
+    }
+    for (const auto& entry : paths) fs::remove(entry.second);
+    select_cache(request, storage, "migrated", accepted);
+    const auto migrated = scan();
+    check(migrated && migrated->records.size() == paths.size() && migrated->cache_candidate,
+        error.empty() ? "retain every turn after removal of the original rollout files" : error.c_str());
+    select_cache(request, storage, "reused", migrated->cache_candidate);
+    const auto reused = scan();
+    check(reused && reused->records.size() == paths.size(), "reuse the migrated rollout order");
+    for (std::size_t row = 0; row < initial->records.size(); ++row) {
+        check(reused->records[row].record_id == initial->records[row].record_id &&
+            reused->records[row].total_tokens == 13, "keep the original turn and amount through reindexing");
+    }
+}
+
+void selected_cache_preserves_accepted_cache_write_coverage(const fs::path& fixture)
+{
+    const auto profile = fixture / "cache-write-profile";
+    const auto storage = fixture / "cache-write-storage";
+    fs::create_directories(profile / "sessions");
+    fs::create_directory(storage);
+    const auto path = profile / "sessions" / "rollout-cache-write.jsonl";
+    const auto history = [](int total) {
+        // The preceding native observation proves that growth belongs to this
+        // turn so the scanner may replace its total.
+        return metadata() + tokens(0, ",\"cache_write_input_tokens\":0") + start("first") +
+            tokens(total, ",\"cache_write_input_tokens\":9") + complete("first");
+    };
+    write(path, history(35));
+    addon::Usage_scan_request request;
+    request.mode = "incremental";
+    request.context.account_context = addon::Account_context{1, "cache-write-account"};
+    const auto scan = [&] {
+        std::string error;
+        const auto page = codex::scan_usage(request, profile, storage,
+            [] { return false; }, quiet_progress, &error);
+        check(page.has_value(), error.c_str());
+        return *page;
+    };
+    select_cache(request, storage, "initial");
+    const auto first = scan();
+    check(first.records.size() == 1 && first.records.front().cache_creation.value == 9,
+        "a native cache-write witness is present");
+
+    const auto historical = storage / "historical";
+    fs::create_directory(historical);
+    for (const auto* name : {"rollouts", "snapshot", "cache-state"}) {
+        fs::copy_file(storage / "initial" / name, historical / name);
+    }
+    std::ifstream records(storage / "initial" / "records", std::ios::binary);
+    std::string line;
+    check(static_cast<bool>(std::getline(records, line)), "read the original record");
+    auto row = addon::parse_json(line, {}, nullptr);
+    auto usage = row ? addon::decode_usage_record(*row->find("usage"), nullptr, 3) : std::nullopt;
+    check(usage.has_value(), "decode the cache-write fixture");
+    usage->cache_creation = {false, std::nullopt, addon::Usage_field_coverage{0, 1, false, addon::Usage_support::UNSUPPORTED}};
+    row->set("usage", addon::encode_usage_record(*usage, 3));
+    row->erase("temporal_observation");
+    write(historical / "records", addon::serialize_json(*row) + '\n');
+    addon::Contract_failure failure;
+    const auto accepted = addon::seal_usage_cache_candidate(addon::path_to_utf8(historical),
+        addon::path_to_utf8(storage), request.context.account_context, first.snapshot_id,
+        "codex-rollout-cache@3", [] { return false; }, &failure);
+    check(accepted.has_value(), "seal the previous scanner's unsupported dimension");
+
+    // The previous turn gains one token and a new turn contributes nine
+    // writes. Both observations must reconcile with the same selected cache.
+    write(path, history(36) + start("second") + tokens(70, ",\"cache_write_input_tokens\":18") + complete("second"));
+    select_cache(request, storage, "updated", accepted);
+    const auto update = scan();
+    check(update.records.size() == 2 && update.records[0].total_tokens == 36 &&
+        !update.records[0].cache_creation.applicable && !update.records[0].cache_creation.value &&
+        update.records[0].cache_creation.coverage->support == addon::Usage_support::UNSUPPORTED &&
+        update.records[1].total_tokens == 34 && update.records[1].cache_creation.value == 9,
+        "a growing historical turn retains its accepted support while new turns report actual writes");
+    fs::remove(path);
+    select_cache(request, storage, "retained", update.cache_candidate);
+    const auto retained = scan();
+    check(retained.records.size() == 2 && !retained.records[0].cache_creation.applicable &&
+        retained.records[1].cache_creation.value == 9, "retain both historical observations after source removal");
 }
 
 void selected_cache_reparses_previous_parser_revision(const fs::path& fixture)
@@ -796,6 +987,35 @@ void scanner_accepts_new_profiles_and_retains_transient_empty_history(const fs::
     select_cache(request, storage, "profile-absent", page->cache_candidate);
     check(!codex::scan_usage(request, profile, storage, [] { return false; }, quiet_progress, &error) && error == "usage_sessions_unavailable",
         "missing profile itself remains invalid");
+}
+
+void scanner_marks_compressed_only_history(const fs::path& fixture)
+{
+    const auto profile = fixture / "compressed-profile";
+    const auto storage = fixture / "compressed-cache";
+    const auto plain = profile / "archived_sessions" / "rollout-cold.jsonl";
+    const auto compressed = plain.parent_path() / "rollout-cold.jsonl.zst";
+    fs::create_directories(plain.parent_path());
+    fs::create_directory(storage);
+    write(compressed, std::string("\x28\xb5\x2f\xfd\x20\x00\x01\x00\x00", 9));
+    addon::Usage_scan_request request;
+    std::string error;
+    select_cache(request, storage, "fresh");
+    auto page = codex::scan_usage(request, profile, storage, [] { return false; }, quiet_progress, &error);
+    check(page && page->complete && page->records.empty() && page->incomplete_historical_coverage,
+        "a compressed-only rollout leaves historical coverage incomplete");
+
+    write(plain, metadata() + start("cold") + tokens(17) + complete("cold"));
+    select_cache(request, storage, "mixed");
+    page = codex::scan_usage(request, profile, storage, [] { return false; }, quiet_progress, &error);
+    check(page && page->records.size() == 1 && page->records.front().total_tokens == 17 &&
+        !page->incomplete_historical_coverage, "the native plain sibling takes precedence during compression");
+
+    fs::remove(plain);
+    select_cache(request, storage, "retained", page->cache_candidate);
+    page = codex::scan_usage(request, profile, storage, [] { return false; }, quiet_progress, &error);
+    check(page && page->records.size() == 1 && page->records.front().total_tokens == 17 &&
+        page->incomplete_historical_coverage, "compression keeps accepted usage and marks the unread history");
 }
 
 std::string utf8(const fs::path& path)
@@ -2866,9 +3086,12 @@ int main(int argc, char** argv)
         }
         projector_does_not_retain_ignored_large_payloads();
         reducer_keeps_turn_deltas_resets_and_fork_baselines(fixture.path / "rollout-fixture.jsonl");
+        reducer_accounts_for_native_cache_writes(fixture.path / "rollout-fixture.jsonl");
         reducer_preserves_fork_turn_precision(fixture.path / "rollout-fixture.jsonl");
         reducer_keeps_categories_across_interrupted_turns(fixture.path / "rollout-fixture.jsonl");
         selected_cache_reparses_previous_parser_revision(fixture.path);
+        selected_cache_preserves_accepted_cache_write_coverage(fixture.path);
+        selected_cache_preserves_previous_rollout_order(fixture.path);
         reducer_attributes_resumed_turns(fixture.path);
         scanner_keeps_per_turn_repositories(fixture.path);
         selected_cache_repairs_turn_repository(fixture.path);
@@ -2876,6 +3099,7 @@ int main(int argc, char** argv)
         scanner_sorts_pages_and_preserves_cache_on_retry(fixture.path);
         scanner_reads_archived_rollouts(fixture.path);
         scanner_accepts_new_profiles_and_retains_transient_empty_history(fixture.path);
+        scanner_marks_compressed_only_history(fixture.path);
         current_cache_replay_and_loss(fixture.path);
         selected_cache_preserves_peer_validation(fixture.path);
         current_scan_cancellation_preserves_accepted_history(fixture.path);

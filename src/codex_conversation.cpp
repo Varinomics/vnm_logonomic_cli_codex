@@ -40,11 +40,12 @@ std::optional<fs::path> source_profile(
 {
     if (request.account_context) {
         const auto& account = *request.account_context;
-        if (!account.profile_path || account.adapter_account_key != profile_account_key(*account.profile_path)) {
+        const auto selected = granted_profile(account, account.profile_path.value_or(""));
+        if (!selected) {
             fail(failure, "conversation_profile_mismatch", "The selected Codex account does not name its profile.");
             return {};
         }
-        return addon::path_from_utf8(*account.profile_path);
+        return addon::path_from_utf8(selected->profile_path);
     }
     const auto profile = profile_from_environment(request.launch_environment, {}, request.working_directory,
         &failure->reason_code);
@@ -446,12 +447,15 @@ std::optional<Conversation_history> read_history(
                 else
                 if (event != "user_message" && event != "agent_message" && event != "token_count" &&
                     event != "task_complete" && event != "turn_complete" && event != "agent_reasoning" &&
-                    event != "agent_reasoning_raw_content")
+                    event != "agent_reasoning_raw_content" &&
+                    !(event == "thread_settings_applied" && json::member(payload, "thread_settings").is_object()) &&
+                    !((event == "item_started" || event == "item_completed") &&
+                        !json::text(json::member(payload, "item"), "type").empty()))
                 {
                     history.content_understood = false;
                 }
-                // User and assistant events mirror response_item bodies. Using both
-                // would duplicate each displayed message and lose canonical tool data.
+                // Native item notifications describe turn progress; response_item
+                // holds the conversation. Event-only history cannot prove emptiness.
             }
             else
             if (paginated && type != "session_meta" && type != "turn_context" &&
@@ -462,7 +466,9 @@ std::optional<Conversation_history> read_history(
                     "This paginated Codex history contains an unsupported record type.");
             }
             else
-            if (type != "session_meta" && type != "turn_context" && type != "token_usage_record") {
+            if (type != "session_meta" && type != "turn_context" && type != "token_usage_record" &&
+                !(type == "world_state" && json::member(payload, "full").is_boolean() &&
+                    json::member(payload, "state").is_object())) {
                 // Export can retain understood messages beside opaque legacy rows.
                 // Such rows cannot establish that no meaningful content exists.
                 history.content_understood = false;
@@ -513,18 +519,17 @@ addon::Resume_inspect_result inspect_resume(
     const auto& account = request.context.account_context;
     // An old ID-only record does not identify the original store. Inspection is
     // reconstructed later and cannot recover a preparer's environment patch.
-    if (!record || record->sqlite_home.empty() || !account || !account->profile_path ||
-        addon::path_from_utf8(*account->profile_path).generic_u8string() !=
-            addon::path_from_utf8(record->codex_home).generic_u8string() ||
-        account->adapter_account_key != profile_account_key(record->codex_home) ||
+    if (!record || record->sqlite_home.empty() || !account ||
         (cancelled && cancelled()))
     {
         return result;
     }
+    const auto selected = granted_profile(*account, record->codex_home);
+    if (!selected) return result;
     addon::Contract_failure failure;
     std::optional<Conversation_history> history;
     try {
-        history = read_history(addon::path_from_utf8(record->codex_home), record->sqlite_home,
+        history = read_history(addon::path_from_utf8(selected->profile_path), record->sqlite_home,
             record->session_id, cancelled, &failure, true);
     }
     catch (const fs::filesystem_error&) {

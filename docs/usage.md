@@ -8,15 +8,28 @@ unknown cwd remains unattributed.
 Both `sessions` and `archived_sessions` contribute native history, including
 on a fresh scan or reset. Archiving preserves stable native turn identities;
 overlapping copies contribute each turn once and retained history survives moves.
+The native input count includes both cached reads and cache writes. A completed
+turn reports cache writes when its cumulative `cache_write_input_tokens`
+observations establish the amount, including zero. Missing evidence leaves
+that dimension unknown. Turns accepted by an earlier scanner keep their
+original cache-write coverage. Newly accepted turns report the native breakdown.
+Codex can compress cold rollouts into `.jsonl.zst` files. A scan that finds
+only the compressed representation of a rollout reports incomplete historical
+coverage and retains its previously accepted turns. When both representations
+exist, the scan reads the plain sibling once, following Codex's precedence.
 Accounting, cache acceptance and progress follow the independently versioned
-[usage-scan contracts](https://github.com/Varinomics/Logonomic/tree/master/sdk/logonomic_cli_addon_sdk/docs).
+[usage-scan contracts](https://github.com/Varinomics/vnm_logonomic_cli_addon/tree/master/sdk/logonomic_cli_addon_sdk/docs).
 
 ## Cache and reconciliation
 
 Host-selected usage caches use `codex-rollout-cache@3`, whose records retain
 usage-scan@3 native counter provenance. A candidate keeps one metadata line per
 rollout in `rollouts` beside the sorted `records`, so it holds the same four
-files however many rollouts a home has. An incremental scan parses rollouts whose
+files however many rollouts a home has. Rollout metadata is ordered by a hash
+of its recorded source spelling. Older sealed indexes are reordered from their saved
+metadata, including entries whose native files have disappeared. Native turn
+IDs keep copies and account-directory aliases from adding a second debit.
+An incremental scan parses rollouts whose
 size or modification time changed, or whose optional temporal evidence has not
 been examined, and streams the selected cache's records for the others; repair
 and reset parse every rollout. When a source is parsed, unchanged current copies
@@ -96,7 +109,7 @@ scan waiting for another scan of this package, report nothing.
 
 ## Native session identity
 
-The optional [usage-session@1](https://github.com/Varinomics/Logonomic/blob/master/sdk/logonomic_cli_addon_sdk/docs/usage_session_1.md)
+The optional [usage-session@1](https://github.com/Varinomics/vnm_logonomic_cli_addon/blob/master/sdk/logonomic_cli_addon_sdk/docs/usage_session_1.md)
 operation associates scanned record identities with the native lifecycle session
 and states that Codex records exclude the current turn still in flight. It does not rewrite
 ordinary scan responses, stable record/session keys or accepted cache bytes.

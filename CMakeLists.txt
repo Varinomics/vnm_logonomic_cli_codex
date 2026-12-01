@@ -32,7 +32,7 @@ else()
     else()
         include(FetchContent)
         FetchContent_Declare(logonomic_sdk_source
-            GIT_REPOSITORY https://github.com/Varinomics/logonomic.git
+            GIT_REPOSITORY https://github.com/Varinomics/vnm_logonomic_cli_addon.git
             GIT_TAG master
             GIT_SHALLOW TRUE
             SOURCE_SUBDIR sdk/logonomic_cli_addon_sdk)
@@ -171,6 +171,7 @@ else()
 endif()
 
 add_executable(codex_adapter src/adapter.cpp)
+target_compile_definitions(codex_adapter PRIVATE LOGONOMIC_CLI_ADDON_ADAPTER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(codex_adapter PRIVATE codex_provider)
 codex_target(codex_adapter)
 add_executable(codex_helper src/codex_helper.cpp)
@@ -196,6 +197,7 @@ logonomic_cli_addon_package_platform(CODEX_PLATFORM)
 set(CODEX_EXECUTABLE_SUFFIX "${CMAKE_EXECUTABLE_SUFFIX}")
 configure_file(package/logonomic-cli-addon.json.in generated/logonomic-cli-addon.json @ONLY)
 logonomic_cli_addon_add_package(codex_package logonomic.cli.codex CODEX_PACKAGE_DIRECTORY
+    PROJECT_LICENSE LICENSE
     ADAPTER codex_adapter
     HELPERS codex_helper codex_pet_helper codex_launch_bridge codex_quota_helper
     INDEX_ARGUMENTS
@@ -251,7 +253,13 @@ endif()
 codex_target(codex_resume_tests)
 add_dependencies(codex_resume_tests codex_package)
 add_test(NAME codex_resume_tests COMMAND codex_resume_tests "${CODEX_PACKAGE_DIRECTORY}" "$<TARGET_FILE:codex_fake_cli>")
-set_tests_properties(codex_resume_tests PROPERTIES TIMEOUT 30)
+if(WIN32)
+    # The Windows matrix repeats its separately bounded operations over SMB
+    # when the local administrative share is available.
+    set_tests_properties(codex_resume_tests PROPERTIES TIMEOUT 180)
+else()
+    set_tests_properties(codex_resume_tests PROPERTIES TIMEOUT 30)
+endif()
 add_executable(codex_terminal_identity_tests tests/codex_terminal_identity_tests.cpp)
 target_link_libraries(codex_terminal_identity_tests PRIVATE codex_provider)
 if(MINGW)
@@ -313,6 +321,10 @@ set_tests_properties(codex_usage_host_tests PROPERTIES TIMEOUT 120)
 add_test(NAME codex_package_validation COMMAND logonomic_cli_addon_validate "${CODEX_PACKAGE_DIRECTORY}" --platform "${CODEX_PLATFORM}")
 add_test(NAME codex_package_conformance COMMAND logonomic_cli_addon_conformance "${CODEX_PACKAGE_DIRECTORY}")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME codex_account_identity_tests COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/codex_account_identity_tests.py"
+    "${CODEX_PACKAGE_DIRECTORY}/adapter/codex_adapter${CODEX_EXECUTABLE_SUFFIX}")
+set_tests_properties(codex_account_identity_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 add_executable(codex_fake_vnmctl tests/codex_fake_vnmctl.cpp)
 codex_target(codex_fake_vnmctl)
 add_test(NAME codex_reply_helper_tests COMMAND "${Python3_EXECUTABLE}"
