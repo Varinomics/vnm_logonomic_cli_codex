@@ -4,6 +4,7 @@
 #include "codex_preparation.h"
 
 #include <logonomic_cli_addon/capability_ids.h>
+#include <logonomic_cli_addon/launcher_utilities.h>
 #include <logonomic_cli_addon/package_source.h>
 
 #include <algorithm>
@@ -22,7 +23,7 @@ using Environment = std::vector<std::pair<std::string, std::string>>;
 
 bool supports_queue_watcher(std::string_view version)
 {
-    return version_is_at_least(version, 0, 149, 0);
+    return addon::version_is_at_least(version, 0, 149, 0);
 }
 
 Json object(std::initializer_list<std::pair<std::string, Json>> members)

@@ -31,7 +31,7 @@ namespace addon = logonomic::cli_addon;
 
 bool supports_lifecycle_hooks(std::string_view version)
 {
-    return version_is_at_least(version, 0, 146, 0);
+    return addon::version_is_at_least(version, 0, 146, 0);
 }
 
 bool environment_name_equal(std::string_view left, std::string_view right)
