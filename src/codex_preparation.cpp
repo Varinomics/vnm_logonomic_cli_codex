@@ -257,6 +257,11 @@ void prepare_interactive(addon::Invocation_context& context)
     auto native_preparation = prepare_native_launch(*launch,
         launch_environment(request->launch_environment->effective_environment, *launch, profile->profile_path),
         request->working_directory, context, request->terminal_identity.has_value());
+    std::optional<addon::Session_chat_preparation> chat;
+    if (request->session_chat) {
+        const auto& input = native_preparation.session_wake;
+        chat = addon::Session_chat_preparation{input.available, input.binding, input.reason};
+    }
     std::optional<addon::Session_wake_preparation> wake;
     if (request->session_wake) {
         wake = std::move(native_preparation.session_wake);
@@ -275,6 +280,7 @@ void prepare_interactive(addon::Invocation_context& context)
     patch.profile_storage = request->profile_storage;
     patch.account_context = request->account_context;
     patch.session_wake    = std::move(wake);
+    patch.session_chat    = std::move(chat);
     patch.disposition     = addon::Launch_disposition{true, supports_lifecycle_hooks(launch->version), true};
     if (request->codex_invocation) {
         patch.codex_invocation = addon::Codex_invocation{launch->prefix_size};
@@ -371,6 +377,7 @@ void prepare_resume(addon::Invocation_context& context)
         inspection_request.context.declared_assets.clear();
         inspection_request.context.codex_invocation.reset();
         inspection_request.context.session_wake.reset();
+        inspection_request.context.session_chat.reset();
         inspection_request.context.terminal_identity.reset();
         const auto inspection = inspect_resume(inspection_request, [&] { return context.cancel_requested(); });
         if (context.cancel_requested() || inspection.availability == addon::Resume_availability::ABSENT) {
@@ -416,6 +423,11 @@ void prepare_resume(addon::Invocation_context& context)
     if (request->context.session_wake) {
         wake = std::move(native_preparation.session_wake);
     }
+    std::optional<addon::Session_chat_preparation> chat;
+    if (request->context.session_chat) {
+        const auto& input = wake ? *wake : native_preparation.session_wake;
+        chat = addon::Session_chat_preparation{input.available, input.binding, input.reason};
+    }
     if (!add_hooks(*launch, context)) return;
     std::vector<std::string> configuration;
     const std::vector<std::string> options{"-c", "--config", "-p", "--profile", "--enable", "--disable"};
@@ -459,6 +471,7 @@ void prepare_resume(addon::Invocation_context& context)
     result.patch.profile_storage = request->context.profile_storage;
     result.patch.account_context = request->context.account_context;
     result.patch.session_wake = std::move(wake);
+    result.patch.session_chat = std::move(chat);
     if (title_applied) {
         result.patch.terminal_identity = std::move(native_preparation.terminal_identity);
     }

@@ -1,3 +1,5 @@
+#include "codex_chat.h"
+
 #include "codex_accounts.h"
 #include "codex_conversation.h"
 #include "codex_jsonl.h"
@@ -16,6 +18,8 @@
 #include <logonomic_cli_addon/profile_storage.h>
 #include <logonomic_cli_addon/session_contracts.h>
 #include <logonomic_cli_addon/startup_observer.h>
+
+#include <vnm_filesystem_observation.h>
 
 #include <exception>
 #include <string_view>
@@ -52,7 +56,7 @@ void discovery(addon::Invocation_context& context)
     else context.reject_unknown_operation();
 }
 
-void invoke(addon::Invocation_context& context)
+void invoke(addon::Invocation_context& context, codex::Chat_provider& chat)
 {
     const auto& request = context.request();
     try {
@@ -70,6 +74,10 @@ void invoke(addon::Invocation_context& context)
         else
         if (request.capability.capability_id == addon::k_conversation_export_capability_id) {
             addon::handle_conversation_export(context, codex::export_conversation);
+        }
+        else
+        if (request.capability.capability_id == addon::k_session_chat_capability_id) {
+            chat.handle(context);
         }
         else
         if (request.capability.capability_id == addon::k_session_wake_capability_id) {
@@ -169,6 +177,7 @@ int main()
         {addon::k_terminal_codex_invocation_capability_id, addon::k_terminal_codex_invocation_version},
         {addon::k_terminal_identity_capability_id, addon::k_terminal_identity_version},
         {addon::k_session_wake_capability_id, addon::k_session_wake_version},
+        {addon::k_session_chat_capability_id, addon::k_session_chat_version},
         {addon::k_model_context_delivery_capability_id, addon::k_model_context_delivery_version},
         {"interactive-resume", 2}, {"interactive-resume", 3}, {"interactive-resume", 4},
         {"lifecycle-events", 2}, {"helper-ingress", 2},
@@ -189,7 +198,9 @@ int main()
         {addon::k_usage_repository_attribution_capability_id, addon::k_usage_repository_attribution_version},
         {addon::k_usage_session_capability_id, addon::k_usage_session_version},
     };
+    const auto observation_service = std::make_shared<vnm::filesystem_observation::Service>();
+    codex::Chat_provider chat(observation_service);
     addon::Adapter_runtime runtime(std::move(options));
-    runtime.set_invoke_handler(invoke);
+    runtime.set_invoke_handler([&](auto& context) { invoke(context, chat); });
     return runtime.run();
 }

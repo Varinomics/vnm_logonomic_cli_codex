@@ -3,8 +3,8 @@
 [![CI](https://github.com/Varinomics/vnm_logonomic_cli_codex/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Varinomics/vnm_logonomic_cli_codex/actions/workflows/ci.yml)
 
 Standalone C++20 provider package `logonomic.cli.codex` for Logonomic. It uses
-the CLI add-on SDK without Qt or desktop-private headers. Codex itself
-is installed separately.
+the CLI add-on SDK and the maintained Qt Core filesystem observation component;
+it has no desktop-private headers. Codex itself is installed separately.
 
 The package recognizes Codex launchers and selected `CODEX_HOME` accounts,
 prepares interactive launches and exact resume, supplies authenticated hooks,
@@ -30,6 +30,12 @@ Queue acceptance is a native receipt, not mailbox consumption or agent
 acknowledgment. Exact resume has its own private startup observer; optional
 wake unavailability does not prevent ordinary launching.
 
+Optional `session-chat@1` supplies event-driven native conversation records and
+same-session human input to Logonomic's Markdown chat surface. The provider owns
+the exact rollout/store binding, native branch projection and user-queue
+submission. See [live session chat](docs/session_chat.md) for availability and
+source-verification costs.
+
 ## Build and reference
 
 The [contributor guide](https://github.com/Varinomics/vnm_logonomic_cli_addon/blob/master/CONTRIBUTING.md) covers local package checks.
@@ -41,6 +47,8 @@ on Linux and macOS. CMake uses installed toml++ headers or fetches them from ups
 The SDK dependency tracks `vnm_logonomic_cli_addon` on `master`.
 `LOGONOMIC_CLI_ADDON_SDK_SOURCE` can select an explicit local SDK for coordinated
 development. Build `codex_package` in a separate tree.
+Qt 6.12 Core and `vnm_filesystem_observation` supply live native file observation;
+`CODEX_OBSERVATION_SOURCE` selects a coordinated local observation checkout.
 
 - [Building and qualification](docs/building.md): package outputs, runtime
   export rules and focused CTest registrations.

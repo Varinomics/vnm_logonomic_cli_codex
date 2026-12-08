@@ -320,6 +320,48 @@ int main(int argc, char** argv)
                 std::pair<std::string, std::string>{codex::k_export_sqlite_home_environment,
                     utf8(root / "relative-store")}) == 1,
             "Conversation export pins and records the original native store even without a wake offer");
+
+        request.session_chat = addon::Session_chat_offer{};
+        const auto chat_patch = prepare(request);
+        require(chat_patch.session_chat && chat_patch.session_chat->available && !chat_patch.session_wake,
+            "Human chat independently negotiates its original native queue binding");
+        addon::Session_chat_target human;
+        human.provider_session_id = target.provider_session_id;
+        human.working_directory = target.working_directory;
+        human.launcher_argv = *chat_patch.argv;
+        human.launch_environment = target.launch_environment;
+        human.correlation = target.correlation;
+        human.binding = chat_patch.session_chat->binding;
+        // A mailbox reminder already queued in the original TUI does not
+        // suppress a deliberate human prompt or change its native attribution.
+        human.launch_environment.effective_environment.set("CODEX_FIXTURE_WAKE", Json("owned-pending"));
+        addon::Session_chat_submit_request message{std::string(32, 'c'), std::string(32, 'd'),
+            "A human Markdown prompt: **hello** Å 概要\n```text\n$HOME\n```"};
+        Context chat_context;
+        const auto before_human = records(log, "thread/queue/add").size();
+        const auto accepted_human = codex::submit_chat_input(human, message, chat_context);
+        require(accepted_human.disposition == addon::Session_chat_disposition::ACCEPTED && accepted_human.receipt,
+            "Native human queue acceptance did not return its receipt");
+        sent = records(log, "thread/queue/add");
+        const auto* parameters = sent.back().find("request")->find("params");
+        require(sent.size() == before_human + 1 && text(*parameters, "threadId") == human.provider_session_id &&
+            text(*parameters, "clientUserMessageId") == "logonomic-chat:" + message.message_id &&
+            text(parameters->find("input")->as_array().front(), "text") == message.text,
+            "Human chat lost the exact original native thread or rewritten the user's Markdown");
+        require(records(log, "thread/resume").empty() && records(log, "turn/start").empty(),
+            "Chat submission must not start another conversation process or native model turn");
+        for (const std::string scenario : {"lost-reply", "wrong-echo"}) {
+            human.launch_environment.effective_environment.set("CODEX_FIXTURE_WAKE", Json(scenario));
+            const auto before = records(log, "thread/queue/add").size();
+            require(codex::submit_chat_input(human, message, chat_context).disposition ==
+                addon::Session_chat_disposition::UNCERTAIN && records(log, "thread/queue/add").size() == before + 1,
+                "A lost human acceptance reply must not silently retry native input");
+        }
+        human.binding.set("version", Json("0.148.0"));
+        const auto before_stale = records(log, "thread/queue/add").size();
+        require(codex::submit_chat_input(human, message, chat_context).disposition ==
+            addon::Session_chat_disposition::UNAVAILABLE && records(log, "thread/queue/add").size() == before_stale,
+            "Human chat cannot adopt a new on-disk CLI as the original process");
         return 0;
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

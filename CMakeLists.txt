@@ -55,12 +55,15 @@ if(NOT TARGET tomlplusplus::tomlplusplus)
     endif()
 endif()
 
+include(cmake/codex_observation_dependency.cmake)
+
 function(codex_target target)
     target_link_libraries(${target} PRIVATE logonomic_cli_addon_sdk::sdk)
     logonomic_cli_addon_sdk_configure_target(${target})
 endfunction()
 
 add_library(codex_provider STATIC
+    src/codex_chat.cpp
     src/codex_account_refresh.cpp
     src/codex_accounts.cpp
     src/codex_pet.cpp
@@ -86,7 +89,8 @@ add_library(codex_provider STATIC
     src/codex_usage_records.cpp)
 codex_target(codex_provider)
 target_include_directories(codex_provider PUBLIC src)
-target_link_libraries(codex_provider PUBLIC logonomic_cli_addon_sdk::sdk)
+target_link_libraries(codex_provider PUBLIC logonomic_cli_addon_sdk::sdk
+    logonomic_cli_addon_sdk::filesystem_observer)
 if(WIN32)
     target_link_libraries(codex_provider PRIVATE ws2_32 shell32 ole32 uuid)
     if(MINGW)
@@ -186,8 +190,14 @@ endif()
 logonomic_cli_addon_package_platform(CODEX_PLATFORM)
 set(CODEX_EXECUTABLE_SUFFIX "${CMAKE_EXECUTABLE_SUFFIX}")
 configure_file(package/logonomic-cli-addon.json.in generated/logonomic-cli-addon.json @ONLY)
-logonomic_cli_addon_add_package(codex_package logonomic.cli.codex CODEX_PACKAGE_DIRECTORY
-    PROJECT_LICENSE LICENSE
+set(CODEX_QTBASE_SOURCE "" CACHE PATH "qtbase source matching the selected runtime (notices)")
+set(CODEX_RUNTIME_NOTICES_DIRECTORY "" CACHE PATH "External runtime notices by library filename")
+set(CODEX_LINUX_RUNTIME_MATERIAL "" CACHE FILEPATH "Selected Qt/runtime input provenance")
+logonomic_cli_addon_add_qt_package(codex_package logonomic.cli.codex CODEX_PACKAGE_DIRECTORY
+    QTBASE_SOURCE "${CODEX_QTBASE_SOURCE}"
+    RUNTIME_NOTICES "${CODEX_RUNTIME_NOTICES_DIRECTORY}"
+    LINUX_RUNTIME_MATERIAL "${CODEX_LINUX_RUNTIME_MATERIAL}"
+    EXTRA_FILES LICENSE notices/LICENSE
     ADAPTER codex_adapter
     HELPERS codex_helper codex_pet_helper codex_launch_bridge codex_quota_helper
     INDEX_ARGUMENTS
@@ -233,6 +243,17 @@ endif()
 codex_target(codex_conversation_tests)
 add_test(NAME codex_conversation_tests COMMAND codex_conversation_tests)
 set_tests_properties(codex_conversation_tests PROPERTIES TIMEOUT 30)
+add_executable(codex_chat_tests tests/codex_chat_tests.cpp)
+target_link_libraries(codex_chat_tests PRIVATE codex_provider)
+if(codex_sqlite_include)
+    target_include_directories(codex_chat_tests PRIVATE "${codex_sqlite_include}")
+elseif(TARGET SQLite::SQLite3)
+    target_link_libraries(codex_chat_tests PRIVATE SQLite::SQLite3)
+endif()
+codex_target(codex_chat_tests)
+add_dependencies(codex_chat_tests codex_fake_cli)
+add_test(NAME codex_chat_tests COMMAND codex_chat_tests "$<TARGET_FILE:codex_fake_cli>")
+set_tests_properties(codex_chat_tests PROPERTIES TIMEOUT 30)
 add_executable(codex_resume_tests tests/codex_resume_tests.cpp)
 target_link_libraries(codex_resume_tests PRIVATE codex_provider)
 if(MINGW)

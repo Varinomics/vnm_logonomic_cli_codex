@@ -248,7 +248,8 @@ std::optional<bool> notification_is_queued(
     return std::nullopt;
 }
 
-std::optional<Bound_queue> bound_queue(const addon::Session_wake_target& target)
+template<class Target>
+std::optional<Bound_queue> bound_queue(const Target& target)
 {
     const auto& binding = target.binding;
     const auto* schema = binding.find("schema");
@@ -429,6 +430,39 @@ void handle_session_wake(addon::Invocation_context& context)
         }
     }
     context.succeed(addon::encode_session_wake_notify_result(result));
+}
+
+bool chat_input_available(const addon::Session_chat_target& target)
+{
+    return bound_queue(target).has_value();
+}
+
+addon::Session_chat_submit_result submit_chat_input(
+    const addon::Session_chat_target& target, const addon::Session_chat_submit_request& request,
+    addon::Invocation_context& context)
+{
+    const auto bound = bound_queue(target);
+    if (!bound || context.cancel_requested()) {
+        return {addon::Session_chat_disposition::UNAVAILABLE, "native_queue_unavailable", std::nullopt};
+    }
+    // Human input enters the original TUI's user queue. This does not read or
+    // alter its editor draft, and it does not inherit mailbox suppression.
+    const auto client_id = "logonomic-chat:" + request.message_id;
+    const auto input = Json(Json::Array{object({{"type", Json("text")}, {"text", Json(request.text)},
+        {"text_elements", Json::array()}})});
+    const auto response = call(bound->argv, bound->environment, target.working_directory, "thread/queue/add",
+        object({{"threadId", Json(target.provider_session_id)}, {"input", input},
+            {"clientUserMessageId", Json(client_id)}}), context, bound->sqlite_home);
+    const auto* submission = response.result ? response.result->find("queuedSubmission") : nullptr;
+    const auto* echo = submission ? submission->find("input") : nullptr;
+    if (submission && canonical_uuid(text(*submission, "id")) &&
+        text(*submission, "clientUserMessageId") == client_id && echo && *echo == input)
+    {
+        return {addon::Session_chat_disposition::ACCEPTED, {}, text(*submission, "id")};
+    }
+    return {response.request_sent ? addon::Session_chat_disposition::UNCERTAIN
+                                 : addon::Session_chat_disposition::UNAVAILABLE,
+        response.request_sent ? "native_queue_acceptance_unknown" : "native_queue_unavailable", std::nullopt};
 }
 
 } // namespace codex

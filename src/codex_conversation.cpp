@@ -302,6 +302,192 @@ struct Conversation_history
     bool events_seen = false;
 };
 
+} // namespace
+
+struct Conversation_projection::State
+{
+    std::string session_id;
+    std::optional<Conversation_store_source> stored_source;
+    Conversation_history history;
+    std::vector<std::string> message_ids;
+    std::vector<std::size_t> turns;
+    bool identity_seen = false;
+    bool paginated = false;
+    std::uint64_t next_ordinal = 0;
+    std::uint64_t message_sequence = 0;
+};
+
+Conversation_projection::Conversation_projection(std::string session_id, std::optional<std::string> history_mode)
+    : m_state(std::make_unique<State>())
+{
+    m_state->session_id = std::move(session_id);
+    if (history_mode) m_state->stored_source = Conversation_store_source{{}, std::move(*history_mode)};
+}
+
+Conversation_projection::~Conversation_projection() = default;
+
+void Conversation_projection::reset()
+{
+    const auto session_id = m_state->session_id;
+    const auto stored_source = m_state->stored_source;
+    m_state = std::make_unique<State>();
+    m_state->session_id = session_id;
+    m_state->stored_source = stored_source;
+}
+
+const std::vector<Message>& Conversation_projection::messages() const { return m_state->history.messages; }
+const std::vector<std::string>& Conversation_projection::message_ids() const { return m_state->message_ids; }
+bool Conversation_projection::identity_seen() const { return m_state->identity_seen; }
+bool Conversation_projection::content_understood() const { return m_state->history.content_understood; }
+bool Conversation_projection::events_seen() const { return m_state->history.events_seen; }
+
+bool Conversation_projection::append(const Json& row, addon::Contract_failure* error)
+{
+    auto& history = m_state->history;
+    auto& messages = history.messages;
+    auto& message_ids = m_state->message_ids;
+    auto& message_sequence = m_state->message_sequence;
+    auto& turns = m_state->turns;
+    auto& identity_seen = m_state->identity_seen;
+    auto& paginated = m_state->paginated;
+    auto& next_ordinal = m_state->next_ordinal;
+    const auto& session_id = m_state->session_id;
+    const auto& stored_source = m_state->stored_source;
+    const auto type = json::text(row, "type");
+    const auto& payload = json::member(row, "payload");
+    if (!identity_seen) {
+        if (type != "session_meta") {
+            return fail(error, "conversation_source_invalid", "The Codex file does not begin with session metadata.");
+        }
+        identity_seen = true;
+        if (json::text(payload, "id") != session_id) {
+            return fail(error, "conversation_identity_mismatch", "The Codex file names another conversation.");
+        }
+        const auto mode = json::text(payload, "history_mode");
+        paginated = mode == "paginated";
+        if ((!mode.empty() && mode != "legacy" && !paginated) ||
+            !json::member(payload, "history_base").is_null())
+        {
+            return fail(error, "conversation_format_unavailable",
+                "This Codex conversation uses unsupported or referenced native history.");
+        }
+        if (paginated && (!stored_source ||
+                !json::member(payload, "subagent_history_start_ordinal").is_null() ||
+                !json::member(payload, "forked_from_ordinal_exclusive").is_null()))
+        {
+            return fail(error, "conversation_format_unavailable",
+                "This Codex history requires its original state-store binding and a self-contained rollout.");
+        }
+        if (stored_source && stored_source->history_mode != (paginated ? "paginated" : "legacy")) {
+            return fail(error, "conversation_source_changed", "The Codex history mode changed while being read.");
+        }
+        if (!json::member(payload, "forked_from_id").is_null() ||
+            !json::member(payload, "forked_from_ordinal_exclusive").is_null() ||
+            !json::member(payload, "subagent_history_start_ordinal").is_null())
+        {
+            history.content_understood = false;
+        }
+    }
+    else
+    if (paginated && type == "session_meta") {
+        return fail(error, "conversation_format_unavailable",
+            "This paginated Codex history contains inherited session metadata.");
+    }
+    else
+    if (type == "session_meta") {
+        // A legacy inherited metadata block does not prove an empty root.
+        history.content_understood = false;
+    }
+    if (paginated) {
+        const auto& ordinal = json::member(row, "ordinal");
+        if (!ordinal.is_integer() || ordinal.as_integer() < 0 ||
+            static_cast<std::uint64_t>(ordinal.as_integer()) != next_ordinal)
+        {
+            return fail(error, "conversation_format_unavailable",
+                "This paginated Codex history has missing or inconsistent record ordinals.");
+        }
+        ++next_ordinal;
+    }
+    if (type == "response_item") {
+        Message message;
+        if (!response_message(payload, message, error)) {
+            return false;
+        }
+        const auto item_type = json::text(payload, "type");
+        if (item_type == "compaction" || item_type == "compaction_summary" ||
+            item_type == "context_compaction" ||
+            (item_type == "reasoning" && !json::member(payload, "encrypted_content").is_null()) ||
+            (item_type == "message" && message.role != "user" && message.role != "assistant" &&
+                message.role != "system" && message.role != "developer"))
+        {
+            history.content_understood = false;
+        }
+        if (!message.content.empty()) {
+            message_ids.push_back("rollout:" + std::to_string(++message_sequence));
+            messages.push_back(std::move(message));
+        }
+    }
+    else
+    if (type == "event_msg") {
+        history.events_seen = true;
+        const auto event = json::text(payload, "type");
+        if (event == "task_started" || event == "turn_started") {
+            turns.push_back(messages.size());
+        }
+        else
+        if (event == "thread_rolled_back") {
+            if (paginated) {
+                return fail(error, "conversation_branch_unavailable",
+                    "This paginated Codex history contains an unsupported rollback marker.");
+            }
+            const auto& count = json::member(payload, "num_turns");
+            if (!count.is_integer() || count.as_integer() < 0 ||
+                static_cast<std::uint64_t>(count.as_integer()) > turns.size())
+            {
+                return fail(error, "conversation_branch_unavailable",
+                    "Codex rollback boundaries are not retained in this conversation.");
+            }
+            if (count.as_integer() > 0) {
+                const auto keep = turns.size() - static_cast<std::size_t>(count.as_integer());
+                messages.resize(turns[keep]);
+                message_ids.resize(turns[keep]);
+                turns.resize(keep);
+            }
+        }
+        else
+        if (event != "user_message" && event != "agent_message" && event != "token_count" &&
+            event != "task_complete" && event != "turn_complete" && event != "agent_reasoning" &&
+            event != "agent_reasoning_raw_content" &&
+            !(event == "thread_settings_applied" && json::member(payload, "thread_settings").is_object()) &&
+            !((event == "item_started" || event == "item_completed") &&
+                !json::text(json::member(payload, "item"), "type").empty()))
+        {
+            history.content_understood = false;
+        }
+        // Native item notifications describe turn progress; response_item
+        // holds the conversation. Event-only history cannot prove emptiness.
+    }
+    else
+    if (paginated && type != "session_meta" && type != "turn_context" &&
+        type != "token_usage_record" && type != "world_state" && type != "compacted" &&
+        type != "security_risk_score" && type != "inter_agent_communication_metadata")
+    {
+        return fail(error, "conversation_content_unavailable",
+            "This paginated Codex history contains an unsupported record type.");
+    }
+    else
+    if (type != "session_meta" && type != "turn_context" && type != "token_usage_record" &&
+        !(type == "world_state" && json::member(payload, "full").is_boolean() &&
+            json::member(payload, "state").is_object())) {
+        // Export can retain understood messages beside opaque legacy rows.
+        // Such rows cannot establish that no meaningful content exists.
+        history.content_understood = false;
+    }
+    return true;
+}
+
+namespace {
+
 std::optional<Conversation_history> read_history(
     const fs::path& profile, const std::string& sqlite_home, std::string_view session_id,
     const std::function<bool()>& cancelled,
@@ -337,144 +523,11 @@ std::optional<Conversation_history> read_history(
         }
         return false;
     };
-    Conversation_history history;
-    auto& messages = history.messages;
-    std::vector<std::size_t> turns;
-    bool identity_seen = false;
-    bool paginated = false;
-    std::uint64_t next_ordinal = 0;
+    Conversation_projection projection(std::string(session_id),
+        stored_source ? std::optional(stored_source->history_mode) : std::nullopt);
     const auto snapshot = addon::read_conversation_jsonl(*source,
-        [&](const Json& row, addon::Contract_failure* error) {
-            const auto type = json::text(row, "type");
-            const auto& payload = json::member(row, "payload");
-            if (!identity_seen) {
-                if (type != "session_meta") {
-                    return fail(error, "conversation_source_invalid", "The Codex file does not begin with session metadata.");
-                }
-                identity_seen = true;
-                if (json::text(payload, "id") != session_id) {
-                    return fail(error, "conversation_identity_mismatch", "The Codex file names another conversation.");
-                }
-                const auto mode = json::text(payload, "history_mode");
-                paginated = mode == "paginated";
-                if ((!mode.empty() && mode != "legacy" && !paginated) ||
-                    !json::member(payload, "history_base").is_null())
-                {
-                    return fail(error, "conversation_format_unavailable",
-                        "This Codex conversation uses unsupported or referenced native history.");
-                }
-                if (paginated && (!stored_source ||
-                        !json::member(payload, "subagent_history_start_ordinal").is_null() ||
-                        !json::member(payload, "forked_from_ordinal_exclusive").is_null()))
-                {
-                    return fail(error, "conversation_format_unavailable",
-                        "This Codex history requires its original state-store binding and a self-contained rollout.");
-                }
-                if (stored_source && stored_source->history_mode != (paginated ? "paginated" : "legacy")) {
-                    return fail(error, "conversation_source_changed", "The Codex history mode changed while being read.");
-                }
-                if (!json::member(payload, "forked_from_id").is_null() ||
-                    !json::member(payload, "forked_from_ordinal_exclusive").is_null() ||
-                    !json::member(payload, "subagent_history_start_ordinal").is_null())
-                {
-                    history.content_understood = false;
-                }
-            }
-            else
-            if (paginated && type == "session_meta") {
-                return fail(error, "conversation_format_unavailable",
-                    "This paginated Codex history contains inherited session metadata.");
-            }
-            else
-            if (type == "session_meta") {
-                // A legacy inherited metadata block does not prove an empty root.
-                history.content_understood = false;
-            }
-            if (paginated) {
-                const auto& ordinal = json::member(row, "ordinal");
-                if (!ordinal.is_integer() || ordinal.as_integer() < 0 ||
-                    static_cast<std::uint64_t>(ordinal.as_integer()) != next_ordinal)
-                {
-                    return fail(error, "conversation_format_unavailable",
-                        "This paginated Codex history has missing or inconsistent record ordinals.");
-                }
-                ++next_ordinal;
-            }
-            if (type == "response_item") {
-                Message message;
-                if (!response_message(payload, message, error)) {
-                    return false;
-                }
-                const auto item_type = json::text(payload, "type");
-                if (item_type == "compaction" || item_type == "compaction_summary" ||
-                    item_type == "context_compaction" ||
-                    (item_type == "reasoning" && !json::member(payload, "encrypted_content").is_null()) ||
-                    (item_type == "message" && message.role != "user" && message.role != "assistant" &&
-                        message.role != "system" && message.role != "developer"))
-                {
-                    history.content_understood = false;
-                }
-                if (!message.content.empty()) {
-                    messages.push_back(std::move(message));
-                }
-            }
-            else
-            if (type == "event_msg") {
-                history.events_seen = true;
-                const auto event = json::text(payload, "type");
-                if (event == "task_started" || event == "turn_started") {
-                    turns.push_back(messages.size());
-                }
-                else
-                if (event == "thread_rolled_back") {
-                    if (paginated) {
-                        return fail(error, "conversation_branch_unavailable",
-                            "This paginated Codex history contains an unsupported rollback marker.");
-                    }
-                    const auto& count = json::member(payload, "num_turns");
-                    if (!count.is_integer() || count.as_integer() < 0 ||
-                        static_cast<std::uint64_t>(count.as_integer()) > turns.size())
-                    {
-                        return fail(error, "conversation_branch_unavailable",
-                            "Codex rollback boundaries are not retained in this conversation.");
-                    }
-                    if (count.as_integer() > 0) {
-                        const auto keep = turns.size() - static_cast<std::size_t>(count.as_integer());
-                        messages.resize(turns[keep]);
-                        turns.resize(keep);
-                    }
-                }
-                else
-                if (event != "user_message" && event != "agent_message" && event != "token_count" &&
-                    event != "task_complete" && event != "turn_complete" && event != "agent_reasoning" &&
-                    event != "agent_reasoning_raw_content" &&
-                    !(event == "thread_settings_applied" && json::member(payload, "thread_settings").is_object()) &&
-                    !((event == "item_started" || event == "item_completed") &&
-                        !json::text(json::member(payload, "item"), "type").empty()))
-                {
-                    history.content_understood = false;
-                }
-                // Native item notifications describe turn progress; response_item
-                // holds the conversation. Event-only history cannot prove emptiness.
-            }
-            else
-            if (paginated && type != "session_meta" && type != "turn_context" &&
-                type != "token_usage_record" && type != "world_state" && type != "compacted" &&
-                type != "security_risk_score" && type != "inter_agent_communication_metadata")
-            {
-                return fail(error, "conversation_content_unavailable",
-                    "This paginated Codex history contains an unsupported record type.");
-            }
-            else
-            if (type != "session_meta" && type != "turn_context" && type != "token_usage_record" &&
-                !(type == "world_state" && json::member(payload, "full").is_boolean() &&
-                    json::member(payload, "state").is_object())) {
-                // Export can retain understood messages beside opaque legacy rows.
-                // Such rows cannot establish that no meaningful content exists.
-                history.content_understood = false;
-            }
-            return true;
-        }, stopped, failure);
+        [&](const Json& row, addon::Contract_failure* error) { return projection.append(row, error); },
+        stopped, failure);
     if (!snapshot) {
         return {};
     }
@@ -489,12 +542,12 @@ std::optional<Conversation_history> read_history(
             return {};
         }
     }
-    if (!identity_seen) {
+    if (!projection.identity_seen()) {
         fail(failure, "conversation_source_invalid", "The Codex file has no session metadata.");
         return {};
     }
-    history.incomplete_tail = snapshot->incomplete_tail_omitted;
-    return history;
+    return Conversation_history{projection.messages(), snapshot->incomplete_tail_omitted,
+        projection.content_understood(), projection.events_seen()};
 }
 
 bool meaningful_message(const Message& message)

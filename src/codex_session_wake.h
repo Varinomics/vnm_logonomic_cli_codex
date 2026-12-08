@@ -3,6 +3,7 @@
 #include "codex_launcher.h"
 
 #include <logonomic_cli_addon/session_wake.h>
+#include <logonomic_cli_addon/session_chat.h>
 #include <logonomic_cli_addon/terminal_identity.h>
 
 #include <optional>
@@ -35,5 +36,11 @@ Native_launch_preparation prepare_native_launch(
     bool offer_terminal_identity = false);
 
 void handle_session_wake(logonomic::cli_addon::Invocation_context& context);
+
+bool chat_input_available(const logonomic::cli_addon::Session_chat_target& target);
+logonomic::cli_addon::Session_chat_submit_result submit_chat_input(
+    const logonomic::cli_addon::Session_chat_target& target,
+    const logonomic::cli_addon::Session_chat_submit_request& request,
+    logonomic::cli_addon::Invocation_context& context);
 
 } // namespace codex
