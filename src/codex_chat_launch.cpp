@@ -2,6 +2,7 @@
 
 #include "codex_chat_native.h"
 #include "codex_jsonl.h"
+#include "codex_preparation.h"
 
 #include <logonomic_cli_addon/ids.h>
 #include <logonomic_cli_addon/package_source.h>
