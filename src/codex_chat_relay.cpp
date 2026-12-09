@@ -1,0 +1,809 @@
+#include "codex_chat_native.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QHostAddress>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMap>
+#include <QNetworkProxy>
+#include <QPointer>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QSaveFile>
+#include <QSet>
+#include <QTimer>
+#include <QWebSocket>
+#include <QWebSocketServer>
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace {
+
+QByteArray encoded(const QJsonObject& value)
+{
+    return QJsonDocument(value).toJson(QJsonDocument::Compact);
+}
+
+struct native_item_t
+{
+    QString turn_id;
+    QJsonObject item;
+    QString state;
+    qsizetype bytes = 0;
+};
+
+struct thread_entry_t
+{
+    QJsonObject metadata;
+    QList<QString> order;
+    QHash<QString, native_item_t> items;
+    QSet<QString> streams;
+    QString active_turn;
+    bool terminal = false;
+    bool releasing = false;
+    bool available = true;
+    bool history_complete = true;
+    bool seeding = false;
+    qsizetype bytes = 0;
+};
+
+struct stream_owner_t
+{
+    QString thread_id;
+    QPointer<QWebSocket> peer;
+};
+
+struct native_call_t
+{
+    QPointer<QWebSocket> peer;
+    QJsonValue id;
+    QString method;
+    QJsonObject parameters;
+    QString stream_id;
+    bool terminal = false;
+};
+
+struct pending_request_t
+{
+    QJsonObject request;
+    QString thread_id;
+    bool claimed = false;
+    QPointer<QWebSocket> responder;
+    QJsonValue response_id;
+};
+
+/// One stock app-server connection, shared by its stock terminal and rich view.
+/// A terminal unsubscribe releases only its own holder when rich still owns one.
+class Chat_relay : public QObject
+{
+public:
+    explicit Chat_relay(QJsonObject launch)
+        : m_server(QStringLiteral("Logonomic Codex"), QWebSocketServer::NonSecureMode),
+          m_launch(std::move(launch))
+    {
+        m_token = m_launch.value("token").toString().toUtf8();
+        m_registration = m_launch.value("registration").toString();
+        m_server.setProxy(QNetworkProxy::NoProxy);
+        m_server.setMaxPendingConnections(8);
+        connect(&m_server, &QWebSocketServer::newConnection, this, [this] { accept(); });
+        connect(&m_backend, &QProcess::readyReadStandardOutput, this, [this] { read_backend(); });
+        connect(&m_backend, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) stop(3);
+        });
+        connect(&m_backend, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
+            if (!m_stopping) stop(3);
+            if (m_terminal.state() == QProcess::NotRunning) QCoreApplication::exit(m_exit_code);
+        });
+        connect(&m_terminal, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+            stop(status == QProcess::NormalExit ? code : 3);
+        });
+        connect(&m_terminal, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) stop(3);
+        });
+    }
+
+    ~Chat_relay() override
+    {
+        QFile::remove(m_registration);
+        if (m_terminal.state() != QProcess::NotRunning) m_terminal.kill();
+        if (m_backend.state() != QProcess::NotRunning) m_backend.kill();
+    }
+
+    bool start()
+    {
+        const auto arguments = QCoreApplication::arguments().mid(1);
+        const auto prefix = m_launch.value("prefix_size").toInt();
+        const auto backend = m_launch.value("backend").toArray();
+        if (m_token.size() != 64 || m_registration.isEmpty() || !QFileInfo(m_registration).isAbsolute() ||
+            prefix < 1 || prefix > arguments.size() || backend.isEmpty() ||
+            !m_server.listen(QHostAddress::LocalHost, 0))
+        {
+            return false;
+        }
+        QStringList backend_arguments;
+        for (const auto& value : backend) {
+            if (!value.isString() || value.toString().isEmpty()) return false;
+            backend_arguments.push_back(value.toString());
+        }
+        m_backend.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+        auto backend_environment = QProcessEnvironment::systemEnvironment();
+        backend_environment.remove(codex::k_chat_launch_environment);
+        backend_environment.remove(codex::k_chat_token_environment);
+        m_backend.setProcessEnvironment(backend_environment);
+        auto terminal_arguments = arguments;
+        const auto address = QStringLiteral("ws://127.0.0.1:%1").arg(m_server.serverPort());
+        terminal_arguments.insert(prefix, "--remote");
+        terminal_arguments.insert(prefix + 1, address + "/terminal");
+        terminal_arguments.insert(prefix + 2, "--remote-auth-token-env");
+        terminal_arguments.insert(prefix + 3, codex::k_chat_token_environment);
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.remove(codex::k_chat_launch_environment);
+        environment.insert(codex::k_chat_token_environment, QString::fromUtf8(m_token));
+        m_terminal.setProcessEnvironment(environment);
+        m_terminal.setProcessChannelMode(QProcess::ForwardedChannels);
+        m_terminal.setInputChannelMode(QProcess::ForwardedInputChannel);
+#ifdef _WIN32
+        m_terminal.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* args) {
+            if (GetConsoleCP() != 0) args->flags &= ~CREATE_NO_WINDOW;
+        });
+#endif
+        QSaveFile registration(m_registration);
+        if (!registration.open(QIODevice::WriteOnly)) return false;
+        registration.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+        const auto receipt = encoded({{"version", 1}, {"endpoint", address + "/chat"},
+            {"nonce", m_launch.value("nonce")}});
+        if (registration.write(receipt) != receipt.size() || !registration.commit()) return false;
+        connect(&m_backend, &QProcess::started, this, [this, terminal_arguments] {
+            m_terminal.start(terminal_arguments.front(), terminal_arguments.mid(1));
+        });
+        m_backend.start(backend_arguments.front(), backend_arguments.mid(1));
+        QTimer::singleShot(15000, this, [this] {
+            if (!m_initialized && !m_stopping) stop(3);
+        });
+        return true;
+    }
+
+private:
+    void send(QWebSocket* peer, const QJsonObject& value)
+    {
+        if (!peer || peer->state() != QAbstractSocket::ConnectedState) return;
+        if (peer->bytesToWrite() > static_cast<qint64>(codex::k_chat_native_frame_bytes)) {
+            peer->close(QWebSocketProtocol::CloseCodeTooMuchData);
+            return;
+        }
+        peer->sendTextMessage(QString::fromUtf8(encoded(value)));
+    }
+
+    void result(QWebSocket* peer, const QJsonValue& id, const QJsonObject& value)
+    {
+        send(peer, {{"id", id}, {"result", value}});
+    }
+
+    void error(QWebSocket* peer, const QJsonValue& id, const QString& reason)
+    {
+        send(peer, codex::chat_native_error(id, reason));
+    }
+
+    void upstream(QJsonObject message, native_call_t call = {})
+    {
+        if (m_stopping || m_backend.state() != QProcess::Running ||
+            m_backend.bytesToWrite() > static_cast<qint64>(codex::k_chat_native_frame_bytes))
+        {
+            if (call.peer) error(call.peer, call.id, "native_transport_unavailable");
+            stop(3);
+            return;
+        }
+        if (message.contains("method") && message.contains("id")) {
+            if (m_calls.size() >= 1024 || m_next_id == std::numeric_limits<std::uint64_t>::max()) {
+                if (call.peer) error(call.peer, call.id, "native_request_capacity");
+                return;
+            }
+            const auto id = QStringLiteral("logonomic:%1").arg(++m_next_id);
+            message.insert("id", id);
+            m_calls.insert(id, std::move(call));
+        }
+        const auto bytes = encoded(message) + '\n';
+        if (m_backend.write(bytes) != bytes.size()) stop(3);
+    }
+
+    void accept()
+    {
+        while (m_server.hasPendingConnections()) {
+            auto* peer = m_server.nextPendingConnection();
+            if (!peer) continue;
+            peer->setParent(this);
+            peer->setMaxAllowedIncomingFrameSize(codex::k_chat_native_frame_bytes);
+            peer->setMaxAllowedIncomingMessageSize(codex::k_chat_native_frame_bytes);
+            const auto request = peer->request();
+            const auto path = request.url().path();
+            if (m_stopping || request.rawHeader("Authorization") != "Bearer " + m_token ||
+                !request.rawHeader("Origin").isEmpty() ||
+                (path != "/terminal" && path != "/chat") ||
+                (path == "/terminal" && m_terminal_peer) || m_peers.size() >= 16)
+            {
+                peer->close(QWebSocketProtocol::CloseCodePolicyViolated);
+                peer->deleteLater();
+                continue;
+            }
+            const bool terminal = path == "/terminal";
+            if (terminal) m_terminal_peer = peer;
+            m_peers.insert(peer);
+            connect(peer, &QWebSocket::textMessageReceived, this,
+                [this, peer, terminal](const QString& text) {
+                    QJsonParseError failure;
+                    const auto document = QJsonDocument::fromJson(text.toUtf8(), &failure);
+                    if (failure.error != QJsonParseError::NoError || !document.isObject()) {
+                        peer->close(QWebSocketProtocol::CloseCodeWrongDatatype);
+                        return;
+                    }
+                    if (terminal) terminal_message(peer, document.object());
+                    else control_message(peer, document.object());
+                });
+            connect(peer, &QWebSocket::binaryMessageReceived, this, [peer](const QByteArray&) {
+                peer->close(QWebSocketProtocol::CloseCodeWrongDatatype);
+            });
+            connect(peer, &QWebSocket::disconnected, this, [this, peer, terminal] {
+                m_peers.remove(peer);
+                const auto streams = m_streams.keys();
+                for (const auto& id : streams) {
+                    if (m_streams.value(id).peer == peer) release_stream(id);
+                }
+                if (terminal && !m_stopping) stop(3);
+                peer->deleteLater();
+            });
+        }
+    }
+
+    void terminal_message(QWebSocket* peer, QJsonObject message)
+    {
+        const auto method = message.value("method").toString();
+        const auto id = message.value("id");
+        auto parameters = message.value("params").toObject();
+        if (method.isEmpty()) {
+            const auto key = codex::chat_native_id(id);
+            auto pending = m_requests.find(key);
+            if (pending == m_requests.end() || pending->claimed) return;
+            pending->claimed = true;
+            if (pending->thread_id.isEmpty()) m_requests.erase(pending);
+            upstream(std::move(message));
+            return;
+        }
+        if (method == "thread/unsubscribe") {
+            auto thread = m_threads.find(parameters.value("threadId").toString());
+            if (thread != m_threads.end() && !thread->streams.isEmpty()) {
+                thread->terminal = false;
+                result(peer, id, {{"status", "unsubscribed"}});
+                return;
+            }
+            if (thread != m_threads.end()) thread->releasing = true;
+        }
+        if (!m_initial_applied && (method == "thread/start" || method == "thread/resume")) {
+            const auto overrides = m_launch.value("initial_overrides").toObject();
+            for (auto it = overrides.begin(); it != overrides.end(); ++it) parameters.insert(it.key(), it.value());
+            if (overrides.contains("sandbox")) parameters.remove("permissions");
+            message.insert("params", parameters);
+        }
+        // The native listener serializes this bootstrap with its event stream.
+        // Capture a bounded native page even when the TUI elects lazy history.
+        if (method == "thread/resume" && parameters.value("excludeTurns").toBool())
+        {
+            auto page = parameters.value("initialTurnsPage").toObject();
+            if (page.isEmpty()) page = {{"limit", 20}, {"sortDirection", "desc"}};
+            page.insert("itemsView", "full");
+            parameters.insert("initialTurnsPage", page);
+            message.insert("params", parameters);
+        }
+        if (method == "thread/revert") {
+            m_reverts[parameters.value("threadId").toString()].push_back(
+                parameters.value("beforeTurnId").toString());
+        }
+        native_call_t call{peer, id, method, parameters, {}, true};
+        upstream(std::move(message), std::move(call));
+    }
+
+    void control_message(QWebSocket* peer, const QJsonObject& message)
+    {
+        const auto id = message.value("id");
+        const auto method = message.value("method").toString();
+        const auto parameters = message.value("params").toObject();
+        if (codex::chat_native_id(id).isEmpty()) {
+            peer->close(QWebSocketProtocol::CloseCodeWrongDatatype);
+            return;
+        }
+        if (!m_initialized || m_stopping) {
+            error(peer, id, "native_runtime_unavailable");
+            return;
+        }
+        if (method == "list") {
+            QJsonArray candidates;
+            for (auto it = m_threads.cbegin(); it != m_threads.cend(); ++it) {
+                if (!it->available || it->releasing || (!it->terminal && it->streams.isEmpty())) continue;
+                if (!it->metadata.value("canAcceptDirectInput").toBool()) continue;
+                const auto label = it->metadata.value("name").toString(
+                    it->metadata.value("preview").toString(it.key()));
+                candidates.push_back(QJsonObject{{"id", it.key()}, {"label", label}});
+            }
+            result(peer, id, {{"conversations", candidates}});
+            return;
+        }
+        const auto stream_id = parameters.value("streamId").toString();
+        if (stream_id.isEmpty() || stream_id.size() > 256) {
+            error(peer, id, "native_stream_invalid");
+            return;
+        }
+        if (method == "open") {
+            const auto thread_id = parameters.value("threadId").toString();
+            auto thread = m_threads.find(thread_id);
+            if (m_streams.contains(stream_id) || m_streams.size() >= 128 ||
+                thread == m_threads.end() || !thread->available || thread->releasing ||
+                (!thread->terminal && thread->streams.isEmpty()) ||
+                !thread->metadata.value("canAcceptDirectInput").toBool())
+            {
+                error(peer, id, "native_conversation_unavailable");
+                return;
+            }
+            thread->streams.insert(stream_id);
+            m_streams.insert(stream_id, {thread_id, peer});
+            result(peer, id, snapshot(thread_id));
+            return;
+        }
+        const auto owner = m_streams.constFind(stream_id);
+        if (owner == m_streams.cend() || owner->peer != peer) {
+            error(peer, id, "native_stream_unavailable");
+            return;
+        }
+        const auto thread_id = owner->thread_id;
+        if (method == "close") {
+            release_stream(stream_id);
+            result(peer, id, {});
+            return;
+        }
+        if (method == "respond") {
+            const auto key = codex::chat_native_id(parameters.value("requestId"));
+            auto pending = m_requests.find(key);
+            if (pending == m_requests.end() || pending->thread_id != thread_id || pending->claimed ||
+                !parameters.value("result").isObject())
+            {
+                error(peer, id, "native_request_resolved");
+                return;
+            }
+            pending->claimed = true;
+            pending->responder = peer;
+            pending->response_id = id;
+            upstream({{"id", pending->request.value("id")}, {"result", parameters.value("result")}});
+            return;
+        }
+        static const QSet<QString> methods{
+            "turn/start", "turn/steer", "mcpServer/resource/read", "mcpServer/tool/call", "mcpServerStatus/list",
+            "thread/items/list", "thread/items/read", "thread/turns/list"
+        };
+        const auto native_method = parameters.value("method").toString();
+        auto native_parameters = parameters.value("params").toObject();
+        if (method != "rpc" || !methods.contains(native_method) ||
+            (native_parameters.contains("threadId") && native_parameters.value("threadId") != thread_id))
+        {
+            error(peer, id, "native_operation_unsupported");
+            return;
+        }
+        const auto thread = m_threads.constFind(thread_id);
+        if (thread == m_threads.cend() || !thread->available || thread->releasing) {
+            error(peer, id, "native_conversation_unavailable");
+            return;
+        }
+        native_parameters.insert("threadId", thread_id);
+        native_call_t call{peer, id, native_method, native_parameters, stream_id, false};
+        upstream({{"id", id}, {"method", native_method}, {"params", native_parameters}}, std::move(call));
+    }
+
+    QJsonObject snapshot(const QString& thread_id) const
+    {
+        const auto& thread = m_threads[thread_id];
+        QJsonArray items;
+        for (const auto& id : thread.order) {
+            const auto& item = thread.items[id];
+            items.push_back(QJsonObject{{"turnId", item.turn_id}, {"item", item.item}, {"state", item.state}});
+        }
+        QJsonArray pending;
+        for (const auto& request : m_requests) {
+            if (request.thread_id == thread_id && !request.claimed) pending.push_back(request.request);
+        }
+        return {{"thread", thread.metadata}, {"items", items}, {"pending", pending},
+            {"activeTurnId", thread.active_turn}, {"historyComplete", thread.history_complete}};
+    }
+
+    void publish(const QString& thread_id, const QString& method, const QJsonObject& value)
+    {
+        const auto thread = m_threads.constFind(thread_id);
+        if (thread == m_threads.cend()) return;
+        for (const auto& id : thread->streams) {
+            const auto owner = m_streams.value(id);
+            send(owner.peer, {{"method", method}, {"params", QJsonObject{
+                {"streamId", id}, {"value", value}}}});
+        }
+    }
+
+    bool item(const QString& thread_id, const QString& turn_id, const QJsonObject& value, const QString& state)
+    {
+        auto thread = m_threads.find(thread_id);
+        const auto id = value.value("id").toString();
+        if (thread == m_threads.end() || !thread->available || id.isEmpty()) return false;
+        const auto bytes = encoded(value).size();
+        const auto previous = thread->items.constFind(id);
+        const auto retained = previous == thread->items.cend() ? 0 : previous->bytes;
+        if (thread->bytes - retained + bytes > static_cast<qsizetype>(codex::k_chat_native_state_bytes) ||
+            (previous == thread->items.cend() && thread->items.size() >= static_cast<qsizetype>(codex::k_chat_native_item_limit)))
+        {
+            invalidate(thread_id, "native_history_capacity");
+            return false;
+        }
+        if (previous == thread->items.cend()) thread->order.push_back(id);
+        thread->bytes += bytes - retained;
+        thread->items.insert(id, {turn_id, value, state, bytes});
+        if (!thread->seeding) publish(thread_id, "item", {{"turnId", turn_id}, {"item", value}, {"state", state}});
+        return true;
+    }
+
+    void seed(const QJsonObject& response, const QJsonObject& parameters)
+    {
+        const auto metadata = response.value("thread").toObject();
+        const auto id = metadata.value("id").toString();
+        if (id.isEmpty() || (!m_threads.contains(id) && m_threads.size() >= 128)) return;
+        auto& thread = m_threads[id];
+        thread.metadata = metadata;
+        thread.metadata.remove("turns");
+        thread.terminal = true;
+        thread.releasing = false;
+        thread.available = true;
+        thread.seeding = true;
+        thread.items.clear();
+        thread.order.clear();
+        thread.active_turn.clear();
+        thread.bytes = 0;
+        const auto turns = metadata.value("turns").toArray();
+        const auto page = response.value("initialTurnsPage").toObject();
+        const auto history = page.isEmpty() ? turns : page.value("data").toArray();
+        thread.history_complete = page.isEmpty() ? metadata.value("historyMode").toString() != "paginated" :
+            page.value("nextCursor").isNull();
+        QList<QJsonObject> ordered;
+        for (const auto& turn : history) ordered.push_back(turn.toObject());
+        if (!page.isEmpty() && parameters.value("initialTurnsPage").toObject().value("sortDirection") != "asc")
+            std::reverse(ordered.begin(), ordered.end());
+        for (const auto& turn : ordered) {
+            const auto turn_id = turn.value("id").toString();
+            const auto status = turn.value("status").toString();
+            if (status == "inProgress") thread.active_turn = turn_id;
+            for (const auto& value : turn.value("items").toArray()) {
+                const auto entry = value.toObject();
+                const bool completed = (entry.contains("completedAtMs") && !entry.value("completedAtMs").isNull()) ||
+                    entry.value("status") == "completed" || entry.value("status") == "failed";
+                item(id, turn_id, entry, status == "inProgress" && !completed ? "streaming" : "complete");
+            }
+        }
+        thread.seeding = false;
+        if (thread.available) publish(id, "reset", snapshot(id));
+    }
+
+    void native_event(const QJsonObject& message)
+    {
+        const auto method = message.value("method").toString();
+        const auto parameters = message.value("params").toObject();
+        const auto thread_id = parameters.value("threadId").toString();
+        if (method == "thread/closed" || method == "thread/archived" || method == "thread/deleted") {
+            retire_requests(thread_id);
+            invalidate(thread_id, "native_conversation_closed");
+            m_threads.remove(thread_id);
+            return;
+        }
+        if (method == "account/updated" && parameters.value("reason").toString() != "workspaceRoutingReady") {
+            const auto threads = m_threads.keys();
+            for (const auto& id : threads) invalidate(id, "native_account_changed");
+        }
+        if (method == "mcpServer/startupStatus/updated") {
+            if (thread_id.isEmpty()) {
+                const auto threads = m_threads.keys();
+                for (const auto& id : threads) publish(id, "catalogChanged", parameters);
+            }
+            else publish(thread_id, "catalogChanged", parameters);
+        }
+        if (method == "serverRequest/resolved") {
+            const auto key = codex::chat_native_id(parameters.value("requestId"));
+            const auto request = m_requests.take(key);
+            // Native finish_prompt emits this for both a consumed response and
+            // withdrawal. The notification retires authority; it cannot tell
+            // which answer, if any, won the native callback.
+            publish(thread_id, "resolved", parameters);
+            if (request.responder) error(request.responder, request.response_id, "native_dispatch_uncertain");
+            return;
+        }
+        // Native revert cancels every outstanding callback before reloading
+        // the thread, even when rich history is already unavailable.
+        if (method == "thread/reverted") retire_requests(thread_id);
+        auto thread = m_threads.find(thread_id);
+        if (thread == m_threads.end() || !thread->available) return;
+        if (method == "turn/started" || method == "turn/completed") {
+            const auto turn = parameters.value("turn").toObject();
+            thread->active_turn = method == "turn/started" ? turn.value("id").toString() : QString{};
+            publish(thread_id, "turn", {{"activeTurnId", thread->active_turn}, {"turn", turn}});
+            if (method == "turn/completed") {
+                const auto turn_id = turn.value("id").toString();
+                const auto status = turn.value("status").toString();
+                const auto state = status == "interrupted" ? "cancelled" : status == "failed" ? "failed" : "complete";
+                const auto items = thread->order;
+                for (const auto& id : items) {
+                    const auto entry = thread->items.value(id);
+                    if (entry.turn_id == turn_id && entry.state == "streaming") item(thread_id, turn_id, entry.item, state);
+                }
+            }
+        }
+        if (method == "thread/name/updated") {
+            thread->metadata.insert("name", parameters.value("threadName"));
+        }
+        if (method == "thread/reverted") {
+            auto pending = m_reverts.find(thread_id);
+            if (pending == m_reverts.end() || pending->isEmpty()) {
+                invalidate(thread_id, "native_history_changed");
+                return;
+            }
+            const auto before = pending->takeFirst();
+            if (pending->isEmpty()) m_reverts.erase(pending);
+            bool remove = false;
+            const auto order = thread->order;
+            for (const auto& id : order) {
+                const auto entry = thread->items.value(id);
+                remove = remove || entry.turn_id == before;
+                if (!remove) continue;
+                thread->bytes -= entry.bytes;
+                thread->items.remove(id);
+                thread->order.removeOne(id);
+            }
+            thread->active_turn.clear();
+            publish(thread_id, "reset", snapshot(thread_id));
+            return;
+        }
+        const auto turn_id = parameters.value("turnId").toString();
+        if (method == "item/started" || method == "item/completed") {
+            item(thread_id, turn_id, parameters.value("item").toObject(),
+                method == "item/started" ? "streaming" : "complete");
+            return;
+        }
+        const auto item_id = parameters.value("itemId").toString();
+        auto current = thread->items.constFind(item_id);
+        if (current == thread->items.cend()) {
+            if (method.startsWith("item/") && (method.endsWith("Delta") || method.endsWith("/delta")))
+                invalidate(thread_id, "native_item_missing");
+            return;
+        }
+        auto value = current->item;
+        const auto delta = parameters.value("delta").toString();
+        if (method == "item/agentMessage/delta" || method == "item/plan/delta") {
+            value.insert("text", value.value("text").toString() + delta);
+        }
+        else
+        if (method == "item/commandExecution/outputDelta") {
+            value.insert("aggregatedOutput", value.value("aggregatedOutput").toString() + delta);
+        }
+        else
+        if (method == "item/reasoning/textDelta" || method == "item/reasoning/summaryTextDelta") {
+            const bool summary = method == "item/reasoning/summaryTextDelta";
+            const auto field = summary ? "summary" : "content";
+            const auto index = parameters.value(summary ? "summaryIndex" : "contentIndex").toInt(-1);
+            auto parts = value.value(field).toArray();
+            if (index < 0 || index >= 1024) return;
+            while (parts.size() <= index) parts.push_back(QString{});
+            parts[index] = parts[index].toString() + delta;
+            value.insert(field, parts);
+        }
+        else
+        if (method == "item/mcpToolCall/progress") {
+            value.insert("progress", parameters.value("message"));
+        }
+        else return;
+        const auto current_turn = current->turn_id;
+        const auto current_state = current->state;
+        item(thread_id, current_turn, value, current_state);
+    }
+
+    bool terminal_receives(const QJsonObject& message) const
+    {
+        const auto id = message.value("params").toObject().value("threadId").toString();
+        const auto thread = m_threads.constFind(id);
+        return thread == m_threads.cend() || thread->terminal;
+    }
+
+    void read_backend()
+    {
+        m_input += m_backend.readAllStandardOutput();
+        for (;;) {
+            const auto end = m_input.indexOf('\n');
+            if (end > static_cast<qsizetype>(codex::k_chat_native_frame_bytes) ||
+                (end < 0 && m_input.size() > static_cast<qsizetype>(codex::k_chat_native_frame_bytes)))
+            {
+                stop(3);
+                return;
+            }
+            if (end < 0) return;
+            const auto line = m_input.left(end);
+            m_input.remove(0, end + 1);
+            QJsonParseError failure;
+            const auto document = QJsonDocument::fromJson(line, &failure);
+            if (failure.error != QJsonParseError::NoError || !document.isObject()) {
+                stop(3);
+                return;
+            }
+            auto message = document.object();
+            const auto method = message.value("method").toString();
+            if (method.isEmpty()) {
+                const auto call = m_calls.take(message.value("id").toString());
+                if (call.method.isEmpty()) continue;
+                if (call.method == "thread/revert" && message.contains("error")) {
+                    m_reverts[call.parameters.value("threadId").toString()].removeOne(
+                        call.parameters.value("beforeTurnId").toString());
+                }
+                if (!message.contains("error")) {
+                    const auto response = message.value("result").toObject();
+                    if (call.terminal && (call.method == "thread/start" || call.method == "thread/resume" ||
+                        call.method == "thread/fork"))
+                    {
+                        seed(response, call.parameters);
+                        m_initial_applied = true;
+                    }
+                    if (call.method == "initialize") m_initialized = true;
+                }
+                if (call.method == "thread/unsubscribe") {
+                    const auto id = call.parameters.value("threadId").toString();
+                    if (message.value("result").toObject().value("status") == "notLoaded") retire_requests(id);
+                    auto thread = m_threads.find(id);
+                    if (thread != m_threads.end()) {
+                        thread->releasing = false;
+                        if (!message.contains("error")) {
+                            thread->terminal = false;
+                            if (thread->streams.isEmpty()) m_threads.erase(thread);
+                        }
+                    }
+                }
+                message.insert("id", call.id);
+                send(call.peer, message);
+                continue;
+            }
+            if (message.contains("id")) {
+                const auto key = codex::chat_native_id(message.value("id"));
+                const auto thread_id = message.value("params").toObject().value("threadId").toString();
+                if (key.isEmpty() || m_requests.size() >= 1024) {
+                    stop(3);
+                    return;
+                }
+                m_requests.insert(key, {message, thread_id, false, {}, {}});
+                publish(thread_id, "request", message);
+                if (terminal_receives(message)) send(m_terminal_peer, message);
+                continue;
+            }
+            const bool forward = terminal_receives(message);
+            native_event(message);
+            if (forward) send(m_terminal_peer, message);
+        }
+    }
+
+    void retire_requests(const QString& thread_id)
+    {
+        const auto requests = m_requests.keys();
+        for (const auto& id : requests) {
+            const auto request = m_requests.value(id);
+            if (request.thread_id != thread_id) continue;
+            publish(thread_id, "resolved", {{"threadId", thread_id}, {"requestId", request.request.value("id")}});
+            if (request.responder) error(request.responder, request.response_id, "native_dispatch_uncertain");
+            m_requests.remove(id);
+        }
+    }
+
+    void invalidate(const QString& thread_id, const QString& reason)
+    {
+        auto thread = m_threads.find(thread_id);
+        if (thread == m_threads.end()) return;
+        publish(thread_id, "unavailable", {{"reason", reason}});
+        thread->available = false;
+        for (const auto& id : thread->streams) m_streams.remove(id);
+        thread->streams.clear();
+        thread->items.clear();
+        thread->order.clear();
+        thread->bytes = 0;
+        // Projection limits and account/presentation changes revoke rich
+        // authority without proving that the native callback was withdrawn.
+        // Preserve the terminal's route and the first-response claim until a
+        // native resolution, teardown or revert actually retires that request.
+        for (auto& request : m_requests) {
+            if (request.thread_id != thread_id || !request.responder) continue;
+            error(request.responder, request.response_id, "native_dispatch_uncertain");
+            request.responder.clear();
+            request.response_id = QJsonValue{};
+        }
+        if (!thread->terminal && !thread->releasing && !m_stopping && reason != "native_conversation_closed") {
+            thread->releasing = true;
+            const QJsonObject parameters{{"threadId", thread_id}};
+            upstream({{"id", "release"}, {"method", "thread/unsubscribe"}, {"params", parameters}},
+                {{}, {}, "thread/unsubscribe", parameters, {}, false});
+        }
+    }
+
+    void release_stream(const QString& stream_id)
+    {
+        const auto owner = m_streams.take(stream_id);
+        auto thread = m_threads.find(owner.thread_id);
+        if (thread == m_threads.end()) return;
+        thread->streams.remove(stream_id);
+        if (thread->terminal || !thread->streams.isEmpty() || thread->releasing || m_stopping) return;
+        thread->releasing = true;
+        const QJsonObject parameters{{"threadId", owner.thread_id}};
+        upstream({{"id", "release"}, {"method", "thread/unsubscribe"}, {"params", parameters}},
+            {{}, {}, "thread/unsubscribe", parameters, {}, false});
+    }
+
+    void stop(int code)
+    {
+        if (m_stopping) return;
+        m_stopping = true;
+        m_exit_code = code;
+        m_server.close();
+        QFile::remove(m_registration);
+        const auto threads = m_threads.keys();
+        for (const auto& id : threads) invalidate(id, "native_runtime_closed");
+        m_requests.clear();
+        const auto peers = m_peers;
+        for (auto* peer : peers) peer->close();
+        if (m_terminal.state() != QProcess::NotRunning) m_terminal.terminate();
+        m_backend.closeWriteChannel();
+        if (m_backend.state() == QProcess::NotRunning && m_terminal.state() == QProcess::NotRunning) {
+            QCoreApplication::exit(code);
+            return;
+        }
+        QTimer::singleShot(2000, this, [this] {
+            if (m_terminal.state() != QProcess::NotRunning) m_terminal.kill();
+            if (m_backend.state() != QProcess::NotRunning) m_backend.kill();
+            QCoreApplication::exit(m_exit_code);
+        });
+    }
+
+    QWebSocketServer m_server;
+    QJsonObject m_launch;
+    QByteArray m_token;
+    QString m_registration;
+    QProcess m_backend;
+    QProcess m_terminal;
+    QPointer<QWebSocket> m_terminal_peer;
+    QSet<QWebSocket*> m_peers;
+    QMap<QString, thread_entry_t> m_threads;
+    QHash<QString, stream_owner_t> m_streams;
+    QHash<QString, native_call_t> m_calls;
+    QHash<QString, pending_request_t> m_requests;
+    QHash<QString, QList<QString>> m_reverts;
+    QByteArray m_input;
+    std::uint64_t m_next_id = 0;
+    bool m_initialized = false;
+    bool m_initial_applied = false;
+    bool m_stopping = false;
+    int m_exit_code = 3;
+};
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    QCoreApplication application(argc, argv);
+    QJsonParseError failure;
+    const auto launch = QJsonDocument::fromJson(qgetenv(codex::k_chat_launch_environment), &failure);
+    if (failure.error != QJsonParseError::NoError || !launch.isObject()) return 2;
+    Chat_relay relay(launch.object());
+    if (!relay.start()) return 3;
+    return application.exec();
+}

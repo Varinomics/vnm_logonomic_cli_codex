@@ -30,11 +30,12 @@ Queue acceptance is a native receipt, not mailbox consumption or agent
 acknowledgment. Exact resume has its own private startup observer; optional
 wake unavailability does not prevent ordinary launching.
 
-Optional `session-chat@1` supplies event-driven native conversation records and
-same-session human input to Logonomic's Markdown chat surface. The provider owns
-the exact rollout/store binding, native branch projection and user-queue
-submission. See [live session chat](docs/session_chat.md) for availability and
-source-verification costs.
+Optional `session-chat@2` supplies native streaming rich chat beside the stock
+Codex terminal. A packaged relay shares one stock app-server with the remote
+TUI and an explicitly selected live rich conversation. Terminal navigation
+preserves that selection. The provider owns native blocks, questions, approvals,
+resources and scoped MCP App actions. See [live session chat](docs/session_chat.md)
+for native requirements, lifetimes and qualification limits.
 
 ## Build and reference
 

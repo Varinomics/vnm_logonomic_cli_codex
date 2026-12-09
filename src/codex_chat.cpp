@@ -1,18 +1,23 @@
 #include "codex_chat.h"
 
-#include "codex_conversation.h"
-#include "codex_conversation_source.h"
-#include "codex_session_wake.h"
+#include "codex_chat_connection.h"
+#include "codex_chat_native.h"
 
+#include <logonomic_cli_addon/ids.h>
 #include <logonomic_cli_addon/json_utilities.h>
-#include <logonomic_cli_addon/package_source.h>
 #include <logonomic_cli_addon/session_chat_channel.h>
-#include <logonomic_cli_addon/session_chat_jsonl.h>
 
+#include <QCryptographicHash>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QMap>
+#include <QMimeDatabase>
 #include <QScopeGuard>
+#include <QSet>
 
 #include <atomic>
-#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -22,106 +27,893 @@ namespace codex {
 namespace {
 
 namespace addon = logonomic::cli_addon;
-namespace fs = std::filesystem;
+using Record = addon::Session_chat_record;
+using Kind = addon::Session_chat_record_kind;
+using State = addon::Session_chat_record_state;
+using Mutation = addon::Session_chat_mutation_result;
+using Disposition = addon::Session_chat_disposition;
 
-struct Stream
+QJsonObject native_object(const addon::Json_value& value)
 {
+    return QJsonDocument::fromJson(QByteArray::fromStdString(addon::serialize_json(value))).object();
+}
+
+addon::Json_value contract_object(const QJsonObject& value)
+{
+    const auto bytes = QJsonDocument(value).toJson(QJsonDocument::Compact);
+    addon::Json_parse_limits limits;
+    limits.max_bytes = k_chat_native_frame_bytes;
+    limits.max_string_bytes = k_chat_native_frame_bytes;
+    return addon::parse_json(std::string_view(bytes.constData(), bytes.size()), limits, nullptr)
+        .value_or(addon::Json_value::object());
+}
+
+std::string identifier(const QString& prefix, const QByteArray& value)
+{
+    return (prefix + QCryptographicHash::hash(value, QCryptographicHash::Sha256).toHex()).toStdString();
+}
+
+std::string bounded_label(const QString& value)
+{
+    auto text = value;
+    while (text.toUtf8().size() > static_cast<qsizetype>(addon::k_max_session_chat_label_bytes)) text.chop(1);
+    return text.toStdString();
+}
+
+Mutation unavailable(const char* reason = "native_stream_unavailable")
+{
+    return {Disposition::UNAVAILABLE, reason, {}, addon::Json_value::object(), {}};
+}
+
+Mutation rejected(const char* reason)
+{
+    return {Disposition::REJECTED, reason, {}, addon::Json_value::object(), {}};
+}
+
+Mutation outcome(const chat_native_reply_t& reply, const std::string& receipt)
+{
+    if (reply.result) return {Disposition::ACCEPTED, {}, receipt, addon::Json_value::object(), {}};
+    return {reply.rejected ? Disposition::REJECTED : reply.dispatched ? Disposition::UNCERTAIN : Disposition::UNAVAILABLE,
+        reply.rejected ? "native_request_rejected" : reply.dispatched ? "native_dispatch_uncertain" : "native_transport_unavailable",
+        {}, addon::Json_value::object(), {}};
+}
+
+std::vector<addon::Session_chat_feature> native_features()
+{
+    std::vector<addon::Session_chat_feature> features;
+    for (const auto* id : {"text", "markdown", "reasoning", "tools", "image", "audio", "file",
+        "input_text", "input_image", "input_audio", "approval", "form", "choice", "url", "resources", "widgets"})
+    {
+        features.push_back({id, true, {}});
+    }
+    features.push_back({"video", false, "native_video_unavailable"});
+    features.push_back({"input_file", false, "native_file_input_unavailable"});
+    return features;
+}
+
+QJsonArray approval_decisions(const QString& method, const QJsonObject& parameters)
+{
+    if (method == "item/permissions/requestApproval") {
+        auto permissions = parameters.value("permissions").toObject();
+        for (const auto* key : {"network", "fileSystem"}) {
+            if (permissions.value(key).isNull()) permissions.remove(key);
+        }
+        return {QJsonObject{{"permissions", permissions}, {"scope", "turn"}},
+            QJsonObject{{"permissions", permissions}, {"scope", "session"}},
+            QJsonObject{{"permissions", QJsonObject{}}, {"scope", "turn"}}};
+    }
+    auto decisions = parameters.value("availableDecisions").toArray();
+    if (decisions.isEmpty()) {
+        decisions = {"accept", "acceptForSession", "decline", "cancel"};
+        if (parameters.value("kind") == "humanCommand") decisions = {"accept", "decline", "cancel"};
+    }
+    return decisions;
+}
+
+struct request_entry_t
+{
+    QJsonObject native;
+    addon::Session_chat_pending_request projected;
+};
+
+struct widget_entry_t
+{
+    Record record;
+    QJsonObject origin;
+    QJsonObject tools;
+    QJsonObject data;
+};
+
+/// Projection and native authority for one explicitly selected live conversation.
+/// Native events are serialized by Chat_connection. Mutations may arrive on
+/// adapter workers; the state lock never spans a native request or close.
+class Chat_stream : public std::enable_shared_from_this<Chat_stream>
+{
+public:
     addon::Session_chat_target target;
-    Conversation_store_source native_source;
-    std::unique_ptr<Conversation_projection> projection;
-    std::shared_ptr<addon::Session_chat_channel> channel;
-    std::unique_ptr<addon::Session_chat_jsonl_source> source;
-    std::mutex source_mutex;
-    std::atomic_bool opened = false;
     std::string target_key;
+    std::string conversation_id;
+    std::shared_ptr<addon::Session_chat_channel> channel;
+    std::unique_ptr<Chat_connection> connection;
+    std::atomic_bool opened = false;
+
+    void start(const std::string& stream_id)
+    {
+        const auto weak = weak_from_this();
+        channel = std::make_shared<addon::Session_chat_channel>(stream_id,
+            addon::Session_chat_channel::Handlers{
+                [weak](auto& context, const auto& request) {
+                    const auto stream = weak.lock();
+                    return stream ? stream->submit(context, request) : unavailable();
+                },
+                [weak](auto& context, const auto& request) {
+                    const auto stream = weak.lock();
+                    return stream ? stream->respond(context, request) : unavailable();
+                },
+                [weak](auto& context, const auto& request) {
+                    const auto stream = weak.lock();
+                    return stream ? stream->app_action(context, request) : unavailable();
+                }});
+        channel->set_features(native_features());
+        connection = std::make_unique<Chat_connection>(target.binding, [weak](const auto& event) {
+            if (const auto stream = weak.lock()) stream->event(event);
+        });
+    }
+
+    bool initialize(const QJsonObject& snapshot)
+    {
+        std::lock_guard guard(m_mutex);
+        if (channel->closed() || m_bootstrap_failed ||
+            snapshot.value("thread").toObject().value("id").toString().toStdString() != conversation_id) return false;
+        reset(snapshot);
+        opened = true;
+        const auto queued = std::move(m_queued);
+        m_queued.clear();
+        m_queued_bytes = 0;
+        for (const auto& message : queued) apply_event(message);
+        return !channel->closed() && m_available;
+    }
+
+    addon::Session_chat_open_result result()
+    {
+        std::lock_guard guard(m_mutex);
+        return {m_available, m_available ? "" : "native_stream_unavailable", channel->stream_id(),
+            conversation_id, bounded_label(m_title), native_features(), m_available,
+            m_available ? "" : "native_stream_unavailable"};
+    }
 
     void close()
     {
         channel->close();
-        std::lock_guard guard(source_mutex);
-        if (source) source->close();
+        // Disconnect releases exactly this rich holder at the native relay.
+        if (connection) connection->close();
     }
 
-    bool publish(bool reset, addon::Contract_failure* failure)
+private:
+    void fail(const char* reason)
     {
-        std::vector<addon::Session_chat_record> records;
-        const auto& messages = projection->messages();
-        const auto& ids = projection->message_ids();
-        for (std::size_t index = 0; index < messages.size(); ++index) {
-            auto blocks = addon::session_chat_records(ids[index], messages[index]);
-            records.insert(records.end(), std::make_move_iterator(blocks.begin()), std::make_move_iterator(blocks.end()));
-        }
-        channel->set_input_available(chat_input_available(target), "native_queue_unavailable");
-        return channel->replace_records(std::move(records), reset, failure);
+        m_available = false;
+        channel->invalidate(reason);
     }
 
-    bool read(bool initial, const std::function<bool()>& cancelled, addon::Contract_failure* failure)
+    std::optional<addon::Session_chat_resource> resource(const QByteArray& bytes, const QString& mime)
     {
-        bool reset = false;
-        const auto consume = [&](const addon::Json_value& row, addon::Contract_failure* error) {
-            return projection->append(row, error);
-        };
-        const auto reset_projection = [&] { reset = true; projection->reset(); };
-        const auto acquired = initial
-            ? std::optional<bool>(source->open(cancelled, consume, reset_projection, failure))
-            : source->read_pending(cancelled, consume, reset_projection, failure);
-        if (!acquired || (initial && !*acquired)) return false;
-        if (!*acquired) return true;
-        // SQLite metadata can select a replacement rollout. Its exact DB/WAL
-        // interest wakes this check; an idle observe does not open the store.
-        const auto selected = conversation_store_source(
-            addon::path_from_utf8(addon::json::text(target.binding, "codex_home")),
-            addon::path_from_utf8(addon::json::text(target.binding, "sqlite_home")),
-            target.provider_session_id, cancelled, failure);
-        if (!selected || selected->path != native_source.path || selected->history_mode != native_source.history_mode) {
-            if (failure) *failure = {"session_chat_resync_required", {}};
-            return false;
+        const auto key = identifier("resource:", mime.toUtf8() + '\0' + bytes);
+        const auto found = m_resources.find(key);
+        if (found != m_resources.end()) return found->second;
+        addon::Session_chat_resource reference{addon::random_nonce_hex(), addon::random_nonce_hex(),
+            mime.toStdString(), static_cast<std::uint64_t>(bytes.size())};
+        if (!channel->add_resource(reference, std::string(bytes.constData(), bytes.size()))) {
+            fail("native_resource_capacity");
+            return {};
         }
-        if (!projection->identity_seen()) {
-            if (failure) *failure = {"conversation_source_invalid", {}};
-            return false;
-        }
-        return publish(reset, failure);
+        m_resources.emplace(key, reference);
+        return reference;
     }
+
+    std::optional<addon::Session_chat_resource> local_resource(const QString& path)
+    {
+        if (!QFileInfo(path).isAbsolute()) return {};
+        const auto found = m_files.constFind(path);
+        if (found != m_files.cend()) return found.value();
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly) || file.size() < 0 ||
+            static_cast<std::uint64_t>(file.size()) > addon::k_max_session_chat_resource_bytes) return {};
+        const auto bytes = file.read(static_cast<qint64>(addon::k_max_session_chat_resource_bytes) + 1);
+        if (file.error() != QFileDevice::NoError || !file.atEnd() ||
+            static_cast<std::size_t>(bytes.size()) > addon::k_max_session_chat_resource_bytes) return {};
+        const auto mime = QMimeDatabase{}.mimeTypeForFileNameAndData(path, bytes).name();
+        const auto reference = resource(bytes, mime);
+        if (reference) m_files.insert(path, *reference);
+        return reference;
+    }
+
+    void data(Record& record, const QJsonObject& value)
+    {
+        const auto bytes = QJsonDocument(value).toJson(QJsonDocument::Compact);
+        if (bytes.size() > static_cast<qsizetype>(addon::k_max_session_chat_data_bytes)) {
+            record.data_resource = resource(bytes, "application/json");
+        }
+        else record.data = contract_object(value);
+    }
+
+    Record block(const QJsonObject& native, const QString& turn, const QString& suffix, Kind kind, const QString& state)
+    {
+        Record record;
+        const auto item_id = native.value("id").toString();
+        record.id = identifier("block:", item_id.toUtf8() + '\0' + suffix.toUtf8());
+        record.message_id = item_id.toStdString();
+        record.turn_id = turn.toStdString();
+        record.role = native.value("type") == "userMessage" ? "user" : "assistant";
+        record.kind = kind;
+        record.state = state == "streaming" ? State::IN_PROGRESS : State::COMPLETED;
+        if (state == "failed") record.state = State::FAILED;
+        if (state == "cancelled") record.state = State::CANCELLED;
+        if (native.value("status") == "failed" || (native.contains("error") && !native.value("error").isNull())) record.state = State::FAILED;
+        if (native.value("status") == "declined" || native.value("status") == "cancelled") record.state = State::CANCELLED;
+        const auto phase = native.value("phase").toString();
+        record.phase = phase == "final_answer" ? addon::Session_chat_phase::FINAL :
+            phase == "commentary" ? addon::Session_chat_phase::COMMENTARY : addon::Session_chat_phase::UNKNOWN;
+        return record;
+    }
+
+    void media(Record& record, const QJsonObject& content)
+    {
+        const auto type = content.value("type").toString();
+        if (type == "localImage" || type == "localAudio" || content.contains("path")) {
+            record.resource = local_resource(content.value("path").toString());
+        }
+        else
+        if (content.value("data").isString()) {
+            const auto decoded = QByteArray::fromBase64Encoding(content.value("data").toString().toLatin1(),
+                QByteArray::AbortOnBase64DecodingErrors);
+            if (decoded) record.resource = resource(decoded.decoded, content.value("mimeType").toString("application/octet-stream"));
+        }
+        else
+        if (content.value("url").toString().startsWith("data:")) {
+            const auto url = content.value("url").toString();
+            const auto comma = url.indexOf(',');
+            if (comma > 5 && url.left(comma).endsWith(";base64")) {
+                const auto decoded = QByteArray::fromBase64Encoding(url.mid(comma + 1).toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+                if (decoded) record.resource = resource(decoded.decoded, url.mid(5, comma - 12));
+            }
+        }
+        auto detail = content;
+        detail.remove("data");
+        if (record.resource) detail.remove("url");
+        if (!record.resource) detail.insert("unavailable_reason", "native_media_unavailable");
+        data(record, detail);
+    }
+
+    std::vector<Record> project(const QJsonObject& envelope)
+    {
+        const auto native = envelope.value("item").toObject();
+        const auto type = native.value("type").toString();
+        const auto turn = envelope.value("turnId").toString();
+        const auto state = envelope.value("state").toString();
+        std::vector<Record> records;
+        auto make = [&](const QString& suffix, Kind kind) { return block(native, turn, suffix, kind, state); };
+        if (type == "agentMessage" || type == "plan") {
+            auto record = make("text", Kind::MARKDOWN);
+            record.text = native.value("text").toString().toStdString();
+            auto detail = native;
+            detail.remove("text");
+            data(record, detail);
+            records.push_back(std::move(record));
+        }
+        else
+        if (type == "reasoning") {
+            for (const auto* field : {"summary", "content"}) {
+                int index = 0;
+                for (const auto& text : native.value(field).toArray()) {
+                    auto record = make(QString::fromLatin1(field) + QString::number(index++), Kind::REASONING);
+                    record.label = field;
+                    record.text = text.toString().toStdString();
+                    records.push_back(std::move(record));
+                }
+            }
+        }
+        else
+        if (type == "userMessage") {
+            int index = 0;
+            for (const auto& value : native.value("content").toArray()) {
+                const auto content = value.toObject();
+                const auto kind = content.value("type").toString();
+                auto record = make(QString::number(index++), kind == "text" ? Kind::MARKDOWN :
+                    kind.contains("image", Qt::CaseInsensitive) ? Kind::IMAGE :
+                    kind.contains("audio", Qt::CaseInsensitive) ? Kind::AUDIO : Kind::FILE);
+                if (kind == "text") record.text = content.value("text").toString().toStdString();
+                else media(record, content);
+                records.push_back(std::move(record));
+            }
+        }
+        else
+        if (type == "imageView" || type == "imageGeneration") {
+            auto record = make("image", Kind::IMAGE);
+            auto content = native;
+            if (type == "imageGeneration") {
+                if (native.value("savedPath").isString()) content.insert("path", native.value("savedPath"));
+                else { content.insert("data", native.value("result")); content.insert("mimeType", "image/png"); }
+            }
+            media(record, content);
+            records.push_back(std::move(record));
+        }
+        else {
+            auto call = make("call", Kind::TOOL_CALL);
+            call.tool_call_id = native.value("id").toString().toStdString();
+            call.label = bounded_label(native.value("tool").toString(native.value("name").toString(type)));
+            if (type == "commandExecution") call.text = native.value("command").toString().toStdString();
+            auto detail = native;
+            detail.remove("result"); detail.remove("aggregatedOutput"); detail.remove("contentItems"); detail.remove("output");
+            data(call, detail);
+            records.push_back(std::move(call));
+            if (native.value("aggregatedOutput").isString()) {
+                auto output = make("output", Kind::TOOL_RESULT);
+                output.tool_call_id = native.value("id").toString().toStdString();
+                output.text = native.value("aggregatedOutput").toString().toStdString();
+                records.push_back(std::move(output));
+            }
+            const auto result = native.value("result").toObject();
+            if (!result.isEmpty() || native.contains("output") || native.value("contentItems").isArray()) {
+                auto output = make("result", Kind::TOOL_RESULT);
+                output.tool_call_id = native.value("id").toString().toStdString();
+                data(output, result.isEmpty() ? QJsonObject{{"output", native.value("output")},
+                    {"content", native.value("contentItems")}} : result);
+                records.push_back(std::move(output));
+                int index = 0;
+                for (const auto& value : result.value("content").toArray()) {
+                    const auto part = value.toObject();
+                    const auto kind = part.value("type").toString();
+                    auto output_part = make("result:" + QString::number(index++), kind == "image" ? Kind::IMAGE :
+                        kind == "audio" ? Kind::AUDIO : kind == "text" ? Kind::MARKDOWN : Kind::FILE);
+                    output_part.tool_call_id = native.value("id").toString().toStdString();
+                    if (kind == "text") output_part.text = part.value("text").toString().toStdString();
+                    else media(output_part, part);
+                    records.push_back(std::move(output_part));
+                }
+            }
+        }
+        return records;
+    }
+
+    void publish()
+    {
+        std::vector<Record> records;
+        for (const auto& id : m_order) {
+            const auto found = m_records.constFind(id);
+            if (found == m_records.cend()) continue;
+            records.insert(records.end(), found->begin(), found->end());
+            const auto widget = m_widgets.constFind(id);
+            if (widget != m_widgets.cend()) records.push_back(widget->record);
+        }
+        if (!channel->replace_records(std::move(records))) fail("native_projection_invalid");
+    }
+
+    void upsert(const QJsonObject& envelope)
+    {
+        const auto native = envelope.value("item").toObject();
+        const auto id = native.value("id").toString();
+        if (id.isEmpty()) { fail("native_item_invalid"); return; }
+        auto projected = project(envelope);
+        const auto previous = m_records.constFind(id);
+        if (previous == m_records.cend()) m_order.push_back(id);
+        else {
+            for (auto& record : projected) {
+                for (const auto& old : *previous) {
+                    if (record.id != old.id) continue;
+                    record.revision = old.revision;
+                    if (record != old) ++record.revision;
+                    break;
+                }
+            }
+        }
+        m_records.insert(id, std::move(projected));
+        m_items.insert(id, envelope);
+        if (envelope.value("state") == "complete" && native.value("type") == "mcpToolCall" &&
+            native.value("result").isObject() && !m_widget_loading.contains(id)) schedule_widget(id, native);
+    }
+
+    request_entry_t project_request(const QJsonObject& native, std::uint64_t revision)
+    {
+        request_entry_t entry;
+        entry.native = native;
+        auto& request = entry.projected;
+        request.id = identifier("request:", chat_native_id(native.value("id")).toUtf8());
+        request.revision = revision;
+        const auto method = native.value("method").toString();
+        const auto params = native.value("params").toObject();
+        request.message_id = params.value("itemId").toString().toStdString();
+        request.prompt = params.value("message").toString(params.value("reason").toString()).toStdString();
+        QJsonObject detail;
+        if (method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" ||
+            method == "item/permissions/requestApproval") {
+            request.kind = addon::Session_chat_request_kind::APPROVAL;
+            const bool permissions = method == "item/permissions/requestApproval";
+            request.title = permissions ? "Approve permissions" : method.contains("commandExecution") ? "Approve command" : "Approve file changes";
+            const auto decisions = approval_decisions(method, params);
+            QJsonArray options;
+            int index = 0;
+            for (const auto& decision : decisions) {
+                const auto name = permissions ? QString(index == 0 ? "Allow for this turn" : index == 1 ? "Allow for this session" : "Decline") :
+                    decision.isString() ? decision.toString() : decision.toObject().keys().value(0);
+                options.push_back(QJsonObject{{"id", QString::number(index++)}, {"label", name}, {"value", decision}});
+            }
+            detail = {{"decisions", options}, {"detail", params}};
+            request.response_available = true;
+        }
+        else
+        if (method == "item/tool/requestUserInput") {
+            request.kind = addon::Session_chat_request_kind::CHOICE;
+            request.title = "Answer Codex";
+            QJsonArray questions;
+            for (const auto& value : params.value("questions").toArray()) {
+                const auto native_question = value.toObject();
+                QJsonArray options;
+                for (const auto& choice : native_question.value("options").toArray()) {
+                    const auto option = choice.toObject();
+                    options.push_back(QJsonObject{{"label", option.value("label")},
+                        {"value", option.value("label")}, {"description", option.value("description")}});
+                }
+                questions.push_back(QJsonObject{{"id", native_question.value("id")},
+                    {"label", native_question.value("header")}, {"prompt", native_question.value("question")},
+                    {"multiple", false}, {"options", options}, {"allow_other", native_question.value("isOther")},
+                    {"secret", native_question.value("isSecret")}});
+            }
+            detail.insert("questions", questions);
+            request.response_available = true;
+        }
+        else
+        if (method == "mcpServer/elicitation/request") {
+            request.title = bounded_label(params.value("serverName").toString());
+            const auto mode = params.value("mode").toString();
+            if (mode == "url") {
+                request.kind = addon::Session_chat_request_kind::URL;
+                detail.insert("url", params.value("url"));
+                request.response_available = true;
+            }
+            else
+            if (mode == "form" || mode == "openai/form" || mode == "openaiForm") {
+                request.kind = addon::Session_chat_request_kind::FORM;
+                detail.insert("schema", params.value("requestedSchema"));
+                request.response_available = params.value("requestedSchema").isObject();
+                if (params.value("requestedSchema").toObject().value("type") != "object") detail.insert("response_wrapper", "value");
+            }
+            else detail.insert("native", params);
+        }
+        else {
+            request.title = "Native Codex request";
+            detail.insert("native", params);
+        }
+        if (!request.response_available) request.response_reason = "native_response_unsupported";
+        const auto bytes = QJsonDocument(detail).toJson(QJsonDocument::Compact);
+        if (bytes.size() > static_cast<qsizetype>(addon::k_max_session_chat_data_bytes)) request.data_resource = resource(bytes, "application/json");
+        else request.data = contract_object(detail);
+        return entry;
+    }
+
+    void publish_requests()
+    {
+        std::vector<addon::Session_chat_pending_request> requests;
+        for (const auto& entry : m_requests) requests.push_back(entry.projected);
+        if (!channel->replace_requests(std::move(requests))) fail("native_requests_invalid");
+    }
+
+    void reset(const QJsonObject& snapshot)
+    {
+        ++m_generation;
+        channel->reset();
+        m_records.clear(); m_items.clear(); m_order.clear(); m_requests.clear();
+        m_resources.clear(); m_files.clear(); m_widgets.clear(); m_widget_loading.clear();
+        const auto thread = snapshot.value("thread").toObject();
+        m_title = thread.value("name").toString(thread.value("preview").toString());
+        m_active_turn = snapshot.value("activeTurnId").toString();
+        m_available = true;
+        channel->set_features(native_features());
+        channel->set_input_available(true);
+        const bool complete = snapshot.value("historyComplete").toBool();
+        channel->set_history_state(complete, complete ? addon::Session_chat_history_coverage::COMPLETE :
+            addon::Session_chat_history_coverage::RETAINED_WINDOW);
+        for (const auto& item : snapshot.value("items").toArray()) upsert(item.toObject());
+        for (const auto& value : snapshot.value("pending").toArray()) {
+            auto entry = project_request(value.toObject(), ++m_request_revision);
+            const auto key = QString::fromStdString(entry.projected.id);
+            m_requests.insert(key, std::move(entry));
+        }
+        publish();
+        publish_requests();
+    }
+
+    void event(const QJsonObject& message)
+    {
+        std::lock_guard guard(m_mutex);
+        if (channel->closed()) return;
+        if (!opened) {
+            m_queued_bytes += QJsonDocument(message).toJson(QJsonDocument::Compact).size();
+            if (m_queued.size() >= 4096 || m_queued_bytes > static_cast<qsizetype>(k_chat_native_state_bytes)) {
+                m_bootstrap_failed = true;
+                fail("native_bootstrap_capacity");
+                return;
+            }
+            m_queued.push_back(message);
+            return;
+        }
+        apply_event(message);
+    }
+
+    void apply_event(const QJsonObject& message)
+    {
+        const auto method = message.value("method").toString();
+        const auto params = message.value("params").toObject();
+        if (params.contains("streamId") && params.value("streamId").toString().toStdString() != channel->stream_id()) return;
+        const auto value = params.value("value").toObject();
+        if (method == "unavailable") { fail("native_stream_unavailable"); return; }
+        if (!m_available) return;
+        if (method == "reset") reset(value);
+        else
+        if (method == "item") { upsert(value); publish(); }
+        else
+        if (method == "turn") m_active_turn = value.value("activeTurnId").toString();
+        else
+        if (method == "catalogChanged") {
+            ++m_generation;
+            m_widgets.clear();
+            m_widget_loading.clear();
+            publish();
+            if (value.value("status") == "ready") {
+                for (auto item = m_items.cbegin(); item != m_items.cend(); ++item) {
+                    const auto origin = item->value("item").toObject();
+                    if (origin.value("type") == "mcpToolCall" && origin.value("result").isObject()) schedule_widget(item.key(), origin);
+                }
+            }
+        }
+        else
+        if (method == "request") {
+            const auto key = QString::fromStdString(identifier("request:", chat_native_id(value.value("id")).toUtf8()));
+            const auto old = m_requests.constFind(key);
+            const auto revision = old != m_requests.cend() && old->native == value ? old->projected.revision : ++m_request_revision;
+            m_requests.insert(key, project_request(value, revision));
+            publish_requests();
+        }
+        else
+        if (method == "resolved") {
+            m_requests.remove(QString::fromStdString(identifier("request:", chat_native_id(value.value("requestId")).toUtf8())));
+            publish_requests();
+        }
+    }
+
+    chat_native_reply_t rpc(addon::Invocation_context& context, const QString& method, QJsonObject params)
+    {
+        return connection->call(context, "rpc", {{"streamId", QString::fromStdString(channel->stream_id())},
+            {"method", method}, {"params", params}});
+    }
+
+    void rpc_async(const QString& method, QJsonObject params, Chat_connection::Reply_handler callback)
+    {
+        connection->call_async("rpc", {{"streamId", QString::fromStdString(channel->stream_id())},
+            {"method", method}, {"params", params}}, std::move(callback));
+    }
+
+    Mutation submit(addon::Invocation_context& context, const addon::Session_chat_submit_request& request)
+    {
+        QJsonArray input;
+        for (const auto& part : request.inputs) {
+            if (part.kind == addon::Session_chat_input_kind::TEXT) {
+                input.push_back(QJsonObject{{"type", "text"}, {"text", QString::fromStdString(part.text)}, {"text_elements", QJsonArray{}}});
+            }
+            else
+            if (part.kind == addon::Session_chat_input_kind::IMAGE || part.kind == addon::Session_chat_input_kind::AUDIO) {
+                const auto path = QString::fromStdString(part.path);
+                if (!QFileInfo(path).isAbsolute() || !QFileInfo(path).isFile()) return rejected("native_input_file_unavailable");
+                input.push_back(QJsonObject{{"type", part.kind == addon::Session_chat_input_kind::IMAGE ? "localImage" : "localAudio"}, {"path", path}});
+            }
+            else return rejected("native_file_input_unsupported");
+        }
+        QString active;
+        {
+            std::lock_guard guard(m_mutex);
+            if (!m_available) return unavailable();
+            active = m_active_turn;
+        }
+        QJsonObject parameters{{"input", input}, {"clientUserMessageId", QString::fromStdString(request.operation_id)}};
+        if (!active.isEmpty()) parameters.insert("expectedTurnId", active);
+        const auto reply = rpc(context, active.isEmpty() ? "turn/start" : "turn/steer", parameters);
+        const auto receipt = reply.result ? (active.isEmpty() ? reply.result->value("turn").toObject().value("id").toString() :
+            reply.result->value("turnId").toString()) : QString{};
+        if (reply.result && receipt.isEmpty()) return {Disposition::UNCERTAIN, "native_reply_invalid", {}, addon::Json_value::object(), {}};
+        return outcome(reply, receipt.toStdString());
+    }
+
+    Mutation respond(addon::Invocation_context& context, const addon::Session_chat_respond_request& request)
+    {
+        request_entry_t entry;
+        {
+            std::lock_guard guard(m_mutex);
+            const auto pending = m_requests.constFind(QString::fromStdString(request.request_id));
+            if (!m_available || pending == m_requests.cend() || pending->projected.revision != request.revision ||
+                !pending->projected.response_available) return unavailable("native_request_unavailable");
+            entry = *pending;
+        }
+        const auto method = entry.native.value("method").toString();
+        const auto parameters = entry.native.value("params").toObject();
+        const auto answer = native_object(request.response);
+        const bool cancel = request.kind == addon::Session_chat_response_kind::CANCEL;
+        QJsonObject response;
+        if (entry.projected.kind == addon::Session_chat_request_kind::APPROVAL) {
+            const bool permissions = method == "item/permissions/requestApproval";
+            const auto allowed = approval_decisions(method, parameters);
+            const auto decision = cancel ? (permissions ? allowed.last() : QJsonValue("cancel")) : answer.value("decision");
+            if (!allowed.contains(decision)) return rejected("native_decision_invalid");
+            if (permissions) response = decision.toObject();
+            else response.insert("decision", decision);
+        }
+        else
+        if (method == "item/tool/requestUserInput") {
+            QJsonObject answers;
+            const auto supplied = answer.value("answers").toObject();
+            if (!cancel) {
+                for (const auto& value : parameters.value("questions").toArray()) {
+                    const auto question = value.toObject();
+                    const auto id = question.value("id").toString();
+                    const auto choice = supplied.value(id);
+                    if (!choice.isString()) return rejected("native_answer_invalid");
+                    bool allowed = question.value("isOther").toBool() || question.value("options").toArray().isEmpty();
+                    for (const auto& option : question.value("options").toArray()) allowed = allowed || option.toObject().value("label") == choice;
+                    if (!allowed) return rejected("native_answer_invalid");
+                    answers.insert(id, QJsonObject{{"answers", QJsonArray{choice}}});
+                }
+                if (answers.size() != supplied.size()) return rejected("native_answer_invalid");
+            }
+            response.insert("answers", answers);
+        }
+        else
+        if (method == "mcpServer/elicitation/request") {
+            QJsonValue content = answer;
+            if (parameters.value("mode") == "url") content = QJsonValue::Null;
+            else
+            if (parameters.value("requestedSchema").toObject().value("type") != "object") content = answer.value("value");
+            response = {{"action", cancel ? "cancel" : "accept"}, {"content", cancel ? QJsonValue::Null : content}, {"_meta", QJsonValue::Null}};
+        }
+        else return unavailable("native_response_unsupported");
+        const auto reply = connection->call(context, "respond", {{"streamId", QString::fromStdString(channel->stream_id())},
+            {"requestId", entry.native.value("id")}, {"result", response}});
+        // Stock JSON-RPC responses have no winning-answer acknowledgement.
+        // serverRequest/resolved also follows native withdrawal, so this route
+        // cannot promote a private relay result into confirmed acceptance.
+        if (reply.result)
+            return {Disposition::UNCERTAIN, "native_reply_invalid", {}, addon::Json_value::object(), {}};
+        return outcome(reply, {});
+    }
+
+    QJsonObject catalog_parameters(const QJsonObject& origin) const
+    {
+        QJsonObject parameters{{"serverName", origin.value("server")}, {"detail", "toolsAndAuthOnly"}, {"limit", 100}};
+        if (origin.value("environmentId").isString()) parameters.insert("environmentId", origin.value("environmentId"));
+        return parameters;
+    }
+
+    QJsonObject permitted_tools(const QJsonObject& origin, const QJsonObject& response) const
+    {
+        QJsonObject permitted;
+        const auto server = origin.value("server").toString();
+        const auto environment = origin.value("environmentId").toString();
+        const auto app = origin.value("appContext").toObject();
+        for (const auto& value : response.value("data").toArray()) {
+            const auto entry = value.toObject();
+            if (entry.value("name") != server || entry.value("environmentId").toString() != environment ||
+                (entry.contains("toolsError") && !entry.value("toolsError").isNull())) continue;
+            const auto tools = entry.value("tools").toObject();
+            for (auto it = tools.begin(); it != tools.end(); ++it) {
+                const auto descriptor = it.value().toObject();
+                const auto metadata = descriptor.value("_meta").toObject();
+                const auto ui = metadata.value("ui").toObject();
+                const auto visibility = ui.value("visibility").toArray();
+                const bool standard_app = !ui.isEmpty() && (visibility.isEmpty() || visibility.contains("app"));
+                if (!standard_app && !metadata.value("openai/widgetAccessible").toBool()) continue;
+                if (server == "codex_apps") {
+                    const auto connector = metadata.value("connector_id").toString(metadata.value("connectorId").toString());
+                    const auto original_connector = app.value("connectorId").toString();
+                    const auto original_link = app.value("linkId").toString();
+                    if (original_connector.isEmpty() || !app.contains("linkId") || connector != original_connector) continue;
+                    const bool explicit_link = metadata.value("_codex_apps").toObject().value("requires_explicit_link_id").toBool();
+                    if (explicit_link && original_link.trimmed().isEmpty()) continue;
+                    if (!explicit_link && metadata.value("link_id").toString() != original_link) continue;
+                }
+                const auto name = descriptor.value("name").toString();
+                if (!name.isEmpty()) permitted.insert(name, descriptor);
+            }
+        }
+        return permitted;
+    }
+
+    void publish_widget_data(widget_entry_t& widget)
+    {
+        auto detail = widget.data;
+        const auto bytes = QJsonDocument(detail).toJson(QJsonDocument::Compact);
+        if (bytes.size() > static_cast<qsizetype>(addon::k_max_session_chat_data_bytes)) {
+            widget.record.data_resource = resource(bytes, "application/json");
+            detail.remove("tool_input"); detail.remove("tool_result"); detail.remove("metadata");
+            if (QJsonDocument(detail).toJson(QJsonDocument::Compact).size() > static_cast<qsizetype>(addon::k_max_session_chat_data_bytes)) detail = {};
+        }
+        else widget.record.data_resource.reset();
+        widget.record.widget->data = contract_object(detail);
+    }
+
+    void schedule_widget(const QString& id, const QJsonObject& origin)
+    {
+        const auto uri = origin.value("mcpAppUi").toObject().value("resourceUri").toString(
+            origin.value("mcpAppResourceUri").toString());
+        if (uri.isEmpty()) return;
+        m_widget_loading.insert(id);
+        const auto generation = m_generation;
+        const auto weak = weak_from_this();
+        QJsonObject parameters{{"server", origin.value("server")}, {"uri", uri}};
+        if (origin.value("server") == "codex_apps") parameters.insert("originCallId", id);
+        else
+        if (origin.value("environmentId").isString()) parameters.insert("environmentId", origin.value("environmentId"));
+        rpc_async("mcpServer/resource/read", parameters, [weak, id, uri, origin, generation](chat_native_reply_t reply) {
+            const auto stream = weak.lock();
+            if (!stream || !reply.result) return;
+            {
+                std::lock_guard guard(stream->m_mutex);
+                if (!stream->m_available || stream->m_generation != generation || !stream->m_items.contains(id)) return;
+                if (origin.value("server") == "codex_apps" && reply.result->value("originCallId") != id) return;
+                for (const auto& value : reply.result->value("contents").toArray()) {
+                    const auto content = value.toObject();
+                    const auto mime = content.value("mimeType").toString();
+                    if (!mime.startsWith("text/html") || content.value("uri") != uri) continue;
+                    QByteArray html;
+                    if (content.value("text").isString()) html = content.value("text").toString().toUtf8();
+                    else
+                    if (content.value("blob").isString()) {
+                        const auto decoded = QByteArray::fromBase64Encoding(content.value("blob").toString().toLatin1(),
+                            QByteArray::AbortOnBase64DecodingErrors);
+                        if (!decoded) continue;
+                        html = decoded.decoded;
+                    }
+                    else continue;
+                    const auto reference = stream->resource(html, mime);
+                    if (!reference) return;
+                    const auto envelope = stream->m_items.value(id);
+                    auto record = stream->block(origin, envelope.value("turnId").toString(), "widget", Kind::WIDGET, "complete");
+                    record.tool_call_id = id.toStdString();
+                    const auto metadata = content.value("_meta").toObject();
+                    const auto ui = metadata.value("ui").toObject();
+                    QJsonObject detail{{"tool_input", origin.value("arguments")}, {"tool_result", origin.value("result")},
+                        {"metadata", metadata}, {"csp", ui.value("csp")}, {"permissions", ui.value("permissions")},
+                        {"action_names", QJsonArray{}}, {"capabilities", QJsonObject{}},
+                        {"native_family", origin.value("server") == "codex_apps" ? "codex_apps" : "mcp"}};
+                    addon::Session_chat_widget widget{addon::random_nonce_hex(), id.toStdString(), *reference, addon::Json_value::object()};
+                    record.widget = std::move(widget);
+                    widget_entry_t entry{std::move(record), origin, {}, detail};
+                    stream->publish_widget_data(entry);
+                    stream->m_widgets.insert(id, std::move(entry));
+                    stream->publish();
+                    break;
+                }
+            }
+            stream->rpc_async("mcpServerStatus/list", stream->catalog_parameters(origin),
+                [weak, id, origin, generation](chat_native_reply_t catalog) {
+                    const auto current = weak.lock();
+                    if (!current || !catalog.result) return;
+                    std::lock_guard guard(current->m_mutex);
+                    auto widget = current->m_widgets.find(id);
+                    if (!current->m_available || current->m_generation != generation || widget == current->m_widgets.end()) return;
+                    widget->tools = current->permitted_tools(origin, *catalog.result);
+                    QJsonArray names;
+                    for (const auto& name : widget->tools.keys()) names.push_back(name);
+                    widget->data.insert("action_names", names);
+                    widget->data.insert("capabilities", QJsonObject{{"tools", QJsonObject{{"call", !names.isEmpty()}}}});
+                    current->publish_widget_data(*widget);
+                    ++widget->record.revision;
+                    current->publish();
+                });
+        });
+    }
+
+    Mutation app_action(addon::Invocation_context& context, const addon::Session_chat_app_action_request& request)
+    {
+        widget_entry_t widget;
+        std::uint64_t generation;
+        {
+            std::lock_guard guard(m_mutex);
+            const auto current = m_widgets.constFind(QString::fromStdString(request.tool_call_id));
+            if (!m_available || current == m_widgets.cend() || current->record.id != request.record_id ||
+                current->record.message_id != request.message_id || !current->record.widget ||
+                current->record.widget->id != request.widget_id || !current->tools.contains(QString::fromStdString(request.name)))
+            {
+                return unavailable("native_widget_unavailable");
+            }
+            widget = *current;
+            generation = m_generation;
+        }
+        // The current native catalog and original account are rechecked. The
+        // app supplies a tool name and arguments, never server/account/metadata.
+        const auto catalog = rpc(context, "mcpServerStatus/list", catalog_parameters(widget.origin));
+        if (!catalog.result) return unavailable("native_widget_catalog_unavailable");
+        const auto tools = permitted_tools(widget.origin, *catalog.result);
+        const auto name = QString::fromStdString(request.name);
+        if (!tools.contains(name)) return unavailable("native_widget_action_unavailable");
+        auto arguments = native_object(request.arguments);
+        if (widget.origin.value("server") == "codex_apps") {
+            const auto link = widget.origin.value("appContext").toObject().value("linkId").toString();
+            if (arguments.contains("link_id") && arguments.value("link_id") != link) return rejected("native_widget_account_mismatch");
+            if (tools.value(name).toObject().value("_meta").toObject().value("_codex_apps").toObject().value("requires_explicit_link_id").toBool()) {
+                arguments.insert("link_id", link);
+            }
+        }
+        {
+            std::lock_guard guard(m_mutex);
+            const auto current = m_widgets.constFind(QString::fromStdString(request.tool_call_id));
+            if (!m_available || m_generation != generation || current == m_widgets.cend() ||
+                current->record.widget->id != request.widget_id) return unavailable("native_widget_unavailable");
+        }
+        QJsonObject parameters{{"server", widget.origin.value("server")}, {"tool", name}, {"arguments", arguments}};
+        if (widget.origin.value("environmentId").isString()) parameters.insert("environmentId", widget.origin.value("environmentId"));
+        const auto reply = rpc(context, "mcpServer/tool/call", parameters);
+        if (reply.result && !reply.result->value("content").isArray())
+            return {Disposition::UNCERTAIN, "native_reply_invalid", {}, addon::Json_value::object(), {}};
+        auto result = outcome(reply, request.operation_id);
+        if (reply.result) {
+            std::lock_guard guard(m_mutex);
+            if (m_available && m_generation == generation) {
+                const auto bytes = QJsonDocument(*reply.result).toJson(QJsonDocument::Compact);
+                if (bytes.size() > static_cast<qsizetype>(addon::k_max_session_chat_data_bytes)) result.data_resource = resource(bytes, "application/json");
+                else result.data = contract_object(*reply.result);
+            }
+        }
+        return result;
+    }
+
+    std::mutex m_mutex;
+    bool m_available = false;
+    bool m_bootstrap_failed = false;
+    std::uint64_t m_generation = 0;
+    std::uint64_t m_request_revision = 0;
+    QString m_title;
+    QString m_active_turn;
+    QList<QJsonObject> m_queued;
+    qsizetype m_queued_bytes = 0;
+    QList<QString> m_order;
+    QMap<QString, QJsonObject> m_items;
+    QMap<QString, std::vector<Record>> m_records;
+    QMap<QString, request_entry_t> m_requests;
+    std::map<std::string, addon::Session_chat_resource> m_resources;
+    QMap<QString, addon::Session_chat_resource> m_files;
+    QMap<QString, widget_entry_t> m_widgets;
+    QSet<QString> m_widget_loading;
 };
 
 } // namespace
 
 struct Chat_provider::Impl
 {
-    std::shared_ptr<vnm::filesystem_observation::Service> service;
     std::mutex mutex;
-    std::map<std::string, std::shared_ptr<Stream>> streams;
+    std::map<std::string, std::shared_ptr<Chat_stream>> streams;
     std::set<std::string> retired;
 
-    std::shared_ptr<Stream> find(const std::string& id)
+    std::shared_ptr<Chat_stream> find(const std::string& id)
     {
         std::lock_guard guard(mutex);
-        const auto item = streams.find(id);
-        return item == streams.end() ? nullptr : item->second;
+        const auto found = streams.find(id);
+        return found == streams.end() ? nullptr : found->second;
     }
 
     void close(const std::string& id)
     {
-        std::shared_ptr<Stream> stream;
+        std::shared_ptr<Chat_stream> stream;
         {
             std::lock_guard guard(mutex);
-            const auto item = streams.find(id);
-            if (item != streams.end()) {
-                stream = std::move(item->second);
-                streams.erase(item);
-                retired.insert(id);
-            }
+            const auto found = streams.find(id);
+            if (found == streams.end()) return;
+            stream = std::move(found->second);
+            streams.erase(found);
+            retired.insert(id);
         }
-        if (stream) stream->close();
+        stream->close();
     }
 };
 
-Chat_provider::Chat_provider(std::shared_ptr<vnm::filesystem_observation::Service> service)
-    : m_impl(std::make_unique<Impl>())
-{
-    m_impl->service = std::move(service);
-}
+Chat_provider::Chat_provider() : m_impl(std::make_unique<Impl>()) {}
 
 Chat_provider::~Chat_provider()
 {
@@ -133,84 +925,72 @@ void Chat_provider::handle(addon::Invocation_context& context)
     addon::Contract_failure failure;
     const auto& invocation = context.request();
     const auto failed = [&] { context.fail(addon::Result_status::FAILED, failure.reason_code, failure.detail); };
+    if (invocation.operation == addon::k_session_chat_list_operation) {
+        const auto request = addon::decode_session_chat_list_request(invocation.payload, &failure);
+        if (!request) { failed(); return; }
+        Chat_connection connection(request->target.binding, {});
+        addon::Session_chat_list_result result;
+        if (connection.ready(context)) {
+            const auto reply = connection.call(context, "list", {});
+            if (reply.result) {
+                result.available = true;
+                for (const auto& value : reply.result->value("conversations").toArray()) {
+                    const auto candidate = value.toObject();
+                    const auto id = candidate.value("id").toString().toStdString();
+                    if (id <= request->cursor) continue;
+                    if (result.candidates.size() == request->limit) { result.more = true; break; }
+                    result.candidates.push_back({id, bounded_label(candidate.value("label").toString())});
+                    result.cursor = id;
+                }
+            }
+        }
+        if (!result.available) result.reason = "native_runtime_unavailable";
+        context.succeed(addon::encode_session_chat_list_result(result));
+        return;
+    }
     if (invocation.operation == addon::k_session_chat_open_operation) {
         const auto request = addon::decode_session_chat_open_request(invocation.payload, &failure);
         if (!request) { failed(); return; }
         const auto key = addon::serialize_json_canonical(addon::encode_session_chat_target(request->target));
-        std::shared_ptr<Stream> stream;
+        std::shared_ptr<Chat_stream> stream;
         {
             std::lock_guard guard(m_impl->mutex);
             const auto existing = m_impl->streams.find(request->subscription_id);
             if (existing != m_impl->streams.end()) {
-                const auto& current = existing->second;
-                if (current->target_key != key || !current->opened || current->channel->closed()) {
+                stream = existing->second;
+                if (stream->target_key != key || stream->conversation_id != request->conversation_id || !stream->opened || stream->channel->closed()) {
                     context.fail(addon::Result_status::UNAVAILABLE, "session_chat_open_conflict");
                     return;
                 }
-                const bool input = chat_input_available(current->target);
-                context.succeed(addon::encode_session_chat_open_result(
-                    {true, {}, request->subscription_id, input, input ? "" : "native_queue_unavailable"}));
+                context.succeed(addon::encode_session_chat_open_result(stream->result()));
                 return;
             }
-            if (m_impl->retired.contains(request->subscription_id) ||
-                m_impl->retired.size() + m_impl->streams.size() >= 4096 || m_impl->streams.size() >= 128)
+            if (m_impl->streams.size() >= 128 || m_impl->retired.size() + m_impl->streams.size() >= 4096 ||
+                m_impl->retired.contains(request->subscription_id))
             {
                 context.fail(addon::Result_status::UNAVAILABLE, "session_chat_stream_unavailable");
                 return;
             }
-            stream = std::make_shared<Stream>();
+            stream = std::make_shared<Chat_stream>();
             stream->target = request->target;
             stream->target_key = key;
-            stream->channel = std::make_shared<addon::Session_chat_channel>(request->subscription_id,
-                [target = request->target](auto& call, const auto& input) { return submit_chat_input(target, input, call); });
-            // Reserve the caller-selected identity before native acquisition.
-            // close can revoke it even while initial capture is in flight.
+            stream->conversation_id = request->conversation_id;
+            stream->start(request->subscription_id);
             m_impl->streams.emplace(request->subscription_id, stream);
         }
         bool retained = false;
-        const auto cleanup = qScopeGuard([&] {
-            if (!retained || context.cancel_requested()) m_impl->close(request->subscription_id);
-        });
-        const auto cancelled = [&] { return context.cancel_requested() || stream->channel->closed(); };
-        const auto selected = conversation_store_source(
-            addon::path_from_utf8(addon::json::text(request->target.binding, "codex_home")),
-            addon::path_from_utf8(addon::json::text(request->target.binding, "sqlite_home")),
-            request->target.provider_session_id, cancelled, &failure);
-        bool ready = false;
-        if (selected && !cancelled()) {
-            stream->native_source = *selected;
-            stream->projection = std::make_unique<Conversation_projection>(
-                request->target.provider_session_id, selected->history_mode);
-            const auto database = addon::path_from_utf8(addon::json::text(request->target.binding, "sqlite_home")) /
-                "state_5.sqlite";
-            std::weak_ptr<addon::Session_chat_channel> weak_channel = stream->channel;
-            {
-                std::lock_guard guard(stream->source_mutex);
-                if (!cancelled()) stream->source = std::make_unique<addon::Session_chat_jsonl_source>(m_impl->service, selected->path,
-                    [weak_channel] { if (const auto channel = weak_channel.lock()) channel->notify_source_changed(); },
-                    std::vector<fs::path>{database, addon::path_from_utf8(addon::path_to_utf8(database) + "-wal")});
-            }
-            if (stream->source) ready = stream->read(true, cancelled, &failure);
+        const auto cleanup = qScopeGuard([&] { if (!retained || context.cancel_requested()) m_impl->close(request->subscription_id); });
+        if (stream->connection->ready(context)) {
+            const auto reply = stream->connection->call(context, "open", {{"streamId", QString::fromStdString(request->subscription_id)},
+                {"threadId", QString::fromStdString(request->conversation_id)}});
+            retained = reply.result && stream->initialize(*reply.result) && !context.cancel_requested();
         }
-        if (!ready || cancelled()) {
-            m_impl->close(request->subscription_id);
-            context.succeed(addon::encode_session_chat_open_result({false,
-                failure.reason_code.empty() ? "session_chat_closed" : failure.reason_code, {}, false, {}}));
-            return;
+        if (retained) context.succeed(addon::encode_session_chat_open_result(stream->result()));
+        else {
+            addon::Session_chat_open_result result;
+            result.reason = "native_conversation_unavailable";
+            context.succeed(addon::encode_session_chat_open_result(result));
         }
-        std::weak_ptr<Stream> weak = stream;
-        stream->channel->set_refresh_handler([weak] {
-            const auto current = weak.lock();
-            if (!current || current->channel->closed()) return;
-            addon::Contract_failure failure;
-            if (!current->read(false, [&] { return current->channel->closed(); }, &failure))
-                current->channel->invalidate(failure.reason_code);
-        });
-        stream->opened = true;
-        const bool input = chat_input_available(stream->target);
-        context.succeed(addon::encode_session_chat_open_result(
-            {true, {}, request->subscription_id, input, input ? "" : "native_queue_unavailable"}));
-        retained = true;
         return;
     }
     if (invocation.operation == addon::k_session_chat_close_operation) {
@@ -234,9 +1014,34 @@ void Chat_provider::handle(addon::Invocation_context& context)
         const auto request = addon::decode_session_chat_submit_request(invocation.payload, &failure);
         if (!request) { failed(); return; }
         const auto stream = m_impl->find(request->stream_id);
-        const auto result = stream && stream->opened ? stream->channel->submit(context, *request)
-            : addon::Session_chat_submit_result{addon::Session_chat_disposition::UNAVAILABLE, "session_chat_closed", std::nullopt};
-        context.succeed(addon::encode_session_chat_submit_result(result));
+        context.succeed(addon::encode_session_chat_mutation_result(stream && stream->opened ?
+            stream->channel->submit(context, *request) : unavailable("session_chat_closed")));
+        return;
+    }
+    if (invocation.operation == addon::k_session_chat_respond_operation) {
+        const auto request = addon::decode_session_chat_respond_request(invocation.payload, &failure);
+        if (!request) { failed(); return; }
+        const auto stream = m_impl->find(request->stream_id);
+        context.succeed(addon::encode_session_chat_mutation_result(stream && stream->opened ?
+            stream->channel->respond(context, *request) : unavailable("session_chat_closed")));
+        return;
+    }
+    if (invocation.operation == addon::k_session_chat_app_action_operation) {
+        const auto request = addon::decode_session_chat_app_action_request(invocation.payload, &failure);
+        if (!request) { failed(); return; }
+        const auto stream = m_impl->find(request->stream_id);
+        context.succeed(addon::encode_session_chat_mutation_result(stream && stream->opened ?
+            stream->channel->app_action(context, *request) : unavailable("session_chat_closed")));
+        return;
+    }
+    if (invocation.operation == addon::k_session_chat_read_resource_operation) {
+        const auto request = addon::decode_session_chat_read_resource_request(invocation.payload, &failure);
+        if (!request) { failed(); return; }
+        const auto stream = m_impl->find(request->stream_id);
+        addon::Session_chat_read_resource_result result;
+        result.reason = "session_chat_closed";
+        if (stream && stream->opened) result = stream->channel->read_resource(context, *request);
+        context.succeed(addon::encode_session_chat_read_resource_result(result));
         return;
     }
     context.reject_unknown_operation();

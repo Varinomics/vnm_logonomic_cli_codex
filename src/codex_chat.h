@@ -4,14 +4,12 @@
 
 #include <memory>
 
-namespace vnm::filesystem_observation { class Service; }
-
 namespace codex {
 
 class Chat_provider
 {
 public:
-    explicit Chat_provider(std::shared_ptr<vnm::filesystem_observation::Service> service);
+    Chat_provider();
     ~Chat_provider();
     void handle(logonomic::cli_addon::Invocation_context& context);
 

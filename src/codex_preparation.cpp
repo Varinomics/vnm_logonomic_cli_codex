@@ -1,4 +1,5 @@
 #include "codex_preparation.h"
+#include "codex_chat_launch.h"
 #include "codex_jsonl.h"
 #include "codex_accounts.h"
 #include "codex_conversation.h"
@@ -257,16 +258,18 @@ void prepare_interactive(addon::Invocation_context& context)
     auto native_preparation = prepare_native_launch(*launch,
         launch_environment(request->launch_environment->effective_environment, *launch, profile->profile_path),
         request->working_directory, context, request->terminal_identity.has_value());
-    std::optional<addon::Session_chat_preparation> chat;
-    if (request->session_chat) {
-        const auto& input = native_preparation.session_wake;
-        chat = addon::Session_chat_preparation{input.available, input.binding, input.reason};
-    }
     std::optional<addon::Session_wake_preparation> wake;
     if (request->session_wake) {
         wake = std::move(native_preparation.session_wake);
     }
     if (!add_hooks(*launch, context)) return;
+    std::optional<addon::Session_chat_preparation> chat;
+    if (request->session_chat) {
+        chat = prepare_chat_launch(*launch,
+            launch_environment(request->launch_environment->effective_environment, *launch, profile->profile_path),
+            request->working_directory, context);
+    }
+    const bool native_chat = chat && chat->available;
     addon::Launch_patch patch;
     patch.set             = launch->environment;
     patch.set.emplace_back("CODEX_HOME", profile->profile_path);
@@ -277,13 +280,14 @@ void prepare_interactive(addon::Invocation_context& context)
         patch.unset.emplace_back(k_model_source_environment);
     }
     patch.argv            = launch->argv;
+    if (native_chat) patch.argv->insert(patch.argv->begin(), "{{asset:" + chat_relay_relative_path() + "}}");
     patch.profile_storage = request->profile_storage;
     patch.account_context = request->account_context;
     patch.session_wake    = std::move(wake);
     patch.session_chat    = std::move(chat);
     patch.disposition     = addon::Launch_disposition{true, supports_lifecycle_hooks(launch->version), true};
     if (request->codex_invocation) {
-        patch.codex_invocation = addon::Codex_invocation{launch->prefix_size};
+        patch.codex_invocation = addon::Codex_invocation{launch->prefix_size + (native_chat ? 1 : 0)};
     }
     const auto configuration_end = patch.argv->size();
     if (prompt) {
@@ -423,12 +427,8 @@ void prepare_resume(addon::Invocation_context& context)
     if (request->context.session_wake) {
         wake = std::move(native_preparation.session_wake);
     }
-    std::optional<addon::Session_chat_preparation> chat;
-    if (request->context.session_chat) {
-        const auto& input = wake ? *wake : native_preparation.session_wake;
-        chat = addon::Session_chat_preparation{input.available, input.binding, input.reason};
-    }
     if (!add_hooks(*launch, context)) return;
+    std::optional<addon::Session_chat_preparation> chat;
     std::vector<std::string> configuration;
     const std::vector<std::string> options{"-c", "--config", "-p", "--profile", "--enable", "--disable"};
     for (std::size_t index = launch->prefix_size; index < launch->argv.size(); ++index) {
@@ -450,8 +450,13 @@ void prepare_resume(addon::Invocation_context& context)
     }
     const auto configuration_end = launch->argv.size();
     launch->argv.insert(launch->argv.end(), {"-c", "otel.exporter={otlp-http={endpoint=" +
-        toml_string(request->startup_observer->endpoint) + ",protocol=\"json\"}}", "-c", "otel.log_user_prompt=false",
-        "resume", "-C", working_directory, record->session_id});
+        toml_string(request->startup_observer->endpoint) + ",protocol=\"json\"}}", "-c", "otel.log_user_prompt=false"});
+    if (request->context.session_chat) {
+        chat = prepare_chat_launch(*launch,
+            launch_environment(request->context.launch_environment->effective_environment, *launch, profile->profile_path),
+            working_directory, context);
+    }
+    launch->argv.insert(launch->argv.end(), {"resume", "-C", working_directory, record->session_id});
     const bool title_applied = add_terminal_title(launch->argv, configuration_end, native_preparation.terminal_title);
     addon::Resume_prepare_result result;
 #ifdef _WIN32
@@ -459,6 +464,7 @@ void prepare_resume(addon::Invocation_context& context)
 #else
     result.process.executable = "helpers/codex_launch_bridge";
 #endif
+    if (chat && chat->available) result.process.executable = chat_relay_relative_path();
     result.process.argv           = launch->argv;
     result.process.stdin_behavior = addon::Stdin_behavior::INHERIT;
     result.patch.set = launch->environment;

@@ -1,56 +1,165 @@
-# Live session chat
+# Native rich session chat
 
-`session-chat@1` is independently negotiated at launch. Its private preparation
-binds the verified original executable, account and SQLite store. It does not
-derive availability from conversation export or mailbox wake. Ordinary launches
-remain available when the live contract cannot be established. The host can
-show its header toggle before the first native session ID, while the provider
-waits for authoritative native identity and a supported current rollout.
+`session-chat@2` independently negotiates rich chat for a newly prepared native
+interactive launch. The package uses the **stock Codex app-server and TUI**.
+`helpers/codex_chat_relay` owns one `codex app-server --listen stdio://` process
+and starts the original verified TUI with `--remote` and
+`--remote-auth-token-env`. Both views use that same runtime. Codex is not forked.
 
-The add-on resolves that exact UUID through the prepared `state_5.sqlite` store,
-arms native observation of the selected rollout and store metadata, then captures
-initial history. It preserves native record order, phases, tool blocks and
-supported rollback semantics. Compressed, referenced or unsupported histories
-report explicit unavailability; they do not fall back to another profile or
-terminal text. A store row selecting another rollout invalidates the subscription
-so reopening can bind a fresh source.
+The provider checks the selected executable's native help for the remote
+transport before offering chat. Unsupported launch options or unavailable
+transport leave chat unavailable while preserving ordinary launch. Explicit
+profiles, extra `--add-dir` roots and an already remote launcher currently need
+native remote-launch handling beyond this offer; preparation does not discard
+those settings. Native configuration, selected account, working directory and
+explicit sandbox/approval overrides stay with the owning runtime.
 
-The shared filesystem Service delivers real changes. Idle observe-window expiry
-performs no transcript read, directory scan or export. Native JSONL acquisition
-retains decoding state; unchanged records are not parsed or sent again. Because
-an OS modified event cannot prove that a file was only appended, each actual
-transcript mutation verifies the complete retained prefix with SHA256. A changed
-prefix, replacement, truncation or lost native detail rebuilds the projection.
-This verification costs O(retained file bytes) per coalesced real change; it is
-distinct from incremental decoding and bounded update delivery. Store-only
-events recheck native source selection without rereading the rollout.
+## Explicit live selection
 
-Human submission uses native `thread/queue/add` with the original thread UUID
-and a `logonomic-chat:` client message identity. The short control connection
-does not load or resume a conversation. Codex's original external-queue watcher
-owns delivery into its existing TUI; draft text and native approvals remain
-under Codex's control. Mailbox reminder suppression does not suppress deliberate
-human input. The original process must have the verified queue watcher support
-introduced in 0.149.0; installing a newer executable cannot upgrade an already
-running older process.
+The host lists live conversation candidates and opens the exact conversation
+chosen by the user. A chat stream never follows terminal identity or attention
+changes. Terminal `/new` and `/resume` can move the TUI to another conversation
+while the selected rich conversation retains its own native subscription.
 
-Accepted means a matching native queue receipt was received. It does not mean a
-model turn finished. A lost or mismatched response after dispatch is uncertain
-and is never automatically retried. Closing chat releases observation while an
-already-dispatched request retains its final or uncertain result. Native ID,
-launch generation and host activation changes require a new subscription.
+The relay holds the stock app-server subscription for each terminal/rich owner.
+A terminal unsubscribe releases its terminal holder; the upstream unsubscribe
+is sent when the final holder leaves. Selection and holder acquisition occur
+atomically in the relay's event loop. Chat cannot call `thread/resume`, so a
+saved conversation cannot be silently cold-loaded after a list/open race.
+Native archive, deletion, closure, account changes and runtime shutdown revoke
+affected rich authority. Closing the terminal stops the owned runtime; hiding
+or closing rich chat alone releases only that view.
 
-The SDK bounds retained normalized records to 8MiB/16384 records, pages to 16
-changes and 96KiB encoded JSON, and admitted message IDs to 1024 per stream.
-Native JSONL acquisition is bounded to 64MiB with 8MiB rows; exceeding a bound
-requires resynchronization instead of silent truncation. Provider registries
-bound active streams and retired identities; closed IDs cannot be reused.
+Private loopback WebSocket connections use a per-launch bearer token and reject
+browser Origin requests. The adapter discovers the endpoint from a user-only
+registration file bound to its launch nonce. It watches registration creation
+through native file notifications. **There are no transcript reads, transcript
+watchers, directory scans or export-to-chat conversions.** Message acquisition
+comes from the live native JSON-RPC connection.
 
-`codex_chat_tests` uses real file notifications and a native-schema SQLite
-fixture. `codex_session_wake_tests` exercises the genuine provider input path
-against the fixture native CLI. Passing them qualifies these contracts, not a
-live installed CLI, every native version or another operating system.
+## Native content and input
 
-Native queue behavior is documented against
-[Codex's external queue](https://github.com/openai/codex/tree/rust-v0.160.0/codex-rs/core/src)
-and the package's existing [wake integration](integration.md#live-session-wake).
+The provider retains native item and turn identities, source ordering, phase,
+lifecycle state and structured values. It maps user/assistant Markdown,
+reasoning, plans, command/file/tool activity, tool results and native media to
+typed ordered blocks. Markdown code fences, including Mermaid, stay intact for
+the shared renderer. Later native item updates increment block revisions; the
+shared channel sends bounded acknowledged changes and text append chunks.
+
+Native resume snapshots are captured in the same subscription ordering as
+subsequent events. A lazy TUI resume requests a bounded native full-item page.
+The result explicitly distinguishes complete history from a retained window;
+it never claims that a truncated page is the whole conversation. Native revert
+events remove the known reverted suffix and reset content/resource authority.
+An uncorrelated history replacement requires a fresh selection.
+
+Text input uses native `turn/start`, or `turn/steer` with the exact active turn
+precondition. Native local-image and local-audio inputs preserve host-selected
+paths. Generic file input is unavailable because the inspected native
+`UserInput` union has no arbitrary-file variant. The provider does not replace
+or inject the TUI editor draft.
+
+Native local media and inline image/audio data are captured as immutable opaque
+resources. Missing media remains explicitly unavailable; native URLs are not
+interpreted as host filesystem paths. Large tool data, schemas and widget data
+use resource-backed JSON rather than truncation or string conversion. Resource
+reads are bounded by the shared contract and revoked with their stream/reset.
+
+## Questions, approvals and receipts
+
+Native pending request IDs are separate from content blocks. The provider maps
+command/file approvals, exact requested permission grants with turn/session
+scope, `requestUserInput` questions, standard MCP schema forms and URL
+elicitations. Other native requests remain visible as unsupported rich responses
+and stay under the stock terminal's handling.
+
+Approval choices retain native JSON values; a permission decision cannot grant
+more than the profile in that request. Forms preserve booleans, numbers, arrays
+and objects. Native request resolution removes the corresponding form in both
+views. The relay claims each native request once, so a response already forwarded
+from the terminal cannot later be replaced by a stale rich response.
+
+All submissions, request responses and widget actions use the SDK's shared
+operation-ID ledger. Turn submissions and widget actions require their matching
+native RPC acknowledgement for an accepted receipt. Pending-request answers use
+JSON-RPC responses, for which stock Codex provides no winning-answer
+acknowledgement: `serverRequest/resolved` also follows native withdrawal. A
+dispatched answer therefore retains an uncertain receipt even after resolution,
+and the resolved request loses response authority. The provider does not infer
+acceptance from a disappearing prompt. Transport loss or rich authority loss
+after dispatch also remains uncertain and is never automatically retried.
+Closing a view revokes new operations while retaining already-admitted receipts.
+Request revisions advance when a request is withdrawn and reintroduced.
+
+Rich projection failures and account notifications retire rich authority while
+preserving a still-live terminal callback and its first-response claim. Native
+resolution, thread teardown, revert and runtime exit retire the callback route.
+Ordinary holder release alone does not establish that the native callback ended.
+
+## MCP Apps and original authority
+
+For a completed native MCP tool call with an app resource, the provider reads
+HTML through `mcpServer/resource/read`. Hosted `codex_apps` reads use the original
+`originCallId`; ordinary MCP reads use the exact native server/environment
+registration. Returned CSP, permissions, metadata, structured tool input and
+output remain available to the shared sandboxed MCP Apps renderer.
+
+An app action carries the exact selected stream, message, record, widget,
+tool-call and widget resource/version identities. The provider selects the
+native server and environment from the original tool call. It advertises only
+current app-visible tools and rechecks that native catalog before dispatch.
+Native MCP startup/catalog changes retire old widget authority.
+
+Hosted Apps additionally retain the original connector and account. Native
+Codex resolves the account from catalog `_meta.link_id`, except when
+`_meta._codex_apps.requires_explicit_link_id` requires `arguments.link_id`.
+The provider applies those same rules: a catalog account must match the origin;
+an explicit selector is locked to the original link and a conflicting supplied
+selector is rejected. An explicitly unauthenticated origin is allowed only with
+matching native catalog identity. The browser cannot supply server, environment,
+account-routing metadata or an arbitrary resource URI. Missing original account
+evidence leaves that widget's actions unavailable.
+
+Supported native actions use `mcpServer/tool/call`. The browser bridge receives
+native content, structured results, metadata and tool errors. A tool catalog
+entry is permission to expose the native route, not a bypass of the native
+runtime's enabled-tool or network policy checks.
+
+## Packaging and focused verification
+
+The actual Qt package recipe places the adapter in `adapter/` and native helpers
+in `helpers/`, matching the host's helper-directory contract and launch tokens.
+Linux helpers use an executable-relative RPATH to the single runtime closure in
+`adapter/`; macOS uses the native deployer's loader-relative runtime paths;
+Windows uses identical selected app-local DLL copies in each importing program
+directory. Qt Network and WebSockets acquisition, source notices, SBOM inputs
+and Linux runtime hashes are part of the owning package recipe.
+
+`codex_chat_tests` launches the **actual packaged relay** and exercises the
+production preparation and provider adapter against a deterministic native
+app-server/TUI protocol fixture. It covers explicit live selection, original
+conversation retention across terminal navigation, typed streaming blocks,
+forms, terminal/rich request arbitration, original-account widget actions,
+opaque resources, final-holder release, cold-resume refusal and terminal exit.
+Response-lifetime cases model both a consumed answer and withdrawal before the
+late answer arrives, require uncertain receipts and unchanged operation replay,
+and verify terminal callbacks after account changes, missing rich history and
+the rich retention limit. Native revert, close and runtime-exit cases verify
+the corresponding retirement. The fixture records callback consumption in its
+own native stand-in; that observation is not exposed as an invented native ACK.
+It replaces the old rollout-file/SQLite chat fixture.
+
+This fixture is not a stock interactive-runtime qualification. The smallest
+remaining actual-native check runs the same packaged launch with the inspected
+stock Codex version: establish an authenticated remote TUI, explicitly select
+its live thread, navigate `/new`, verify retained selection, then close rich
+chat and the terminal. It needs no model turn or broad live-provider campaign.
+Actual model-generated content and externally connected Apps remain separate
+integration evidence.
+
+Native mapping references are the installed `codex app-server generate-ts
+--experimental` schema and the corresponding upstream
+[app-server protocol and processors](https://github.com/openai/codex/tree/839e4aa62184a81d2b38ae866a64c4966a51b9b8/codex-rs/app-server),
+[native pending-response and withdrawal handling](https://github.com/openai/codex/blob/839e4aa62184a81d2b38ae866a64c4966a51b9b8/codex-rs/app-server/src/thread_state.rs),
+[stock remote TUI](https://github.com/openai/codex/blob/839e4aa62184a81d2b38ae866a64c4966a51b9b8/codex-rs/tui/src/lib.rs),
+and [native Apps account-selection rules](https://github.com/openai/codex/blob/839e4aa62184a81d2b38ae866a64c4966a51b9b8/codex-rs/core/src/mcp_tool_call/account.rs).

@@ -56,6 +56,7 @@ if(NOT TARGET tomlplusplus::tomlplusplus)
 endif()
 
 include(cmake/codex_observation_dependency.cmake)
+find_package(Qt6 6.12 REQUIRED COMPONENTS Network WebSockets)
 
 function(codex_target target)
     target_link_libraries(${target} PRIVATE logonomic_cli_addon_sdk::sdk)
@@ -64,6 +65,9 @@ endfunction()
 
 add_library(codex_provider STATIC
     src/codex_chat.cpp
+    src/codex_chat_connection.cpp
+    src/codex_chat_launch.cpp
+    src/codex_chat_native.cpp
     src/codex_account_refresh.cpp
     src/codex_accounts.cpp
     src/codex_pet.cpp
@@ -90,7 +94,7 @@ add_library(codex_provider STATIC
 codex_target(codex_provider)
 target_include_directories(codex_provider PUBLIC src)
 target_link_libraries(codex_provider PUBLIC logonomic_cli_addon_sdk::sdk
-    logonomic_cli_addon_sdk::filesystem_observer)
+    logonomic_cli_addon_sdk::filesystem_observer Qt6::WebSockets)
 if(WIN32)
     target_link_libraries(codex_provider PRIVATE ws2_32 shell32 ole32 uuid)
     if(MINGW)
@@ -180,6 +184,9 @@ else()
 endif()
 logonomic_cli_addon_add_launch_bridge(codex_launch_bridge)
 codex_target(codex_launch_bridge)
+add_executable(codex_chat_relay src/codex_chat_relay.cpp src/codex_chat_native.cpp)
+target_link_libraries(codex_chat_relay PRIVATE Qt6::WebSockets)
+codex_target(codex_chat_relay)
 add_executable(codex_quota_helper src/codex_quota_helper.cpp src/codex_quota_exchange.cpp
     src/codex_current_account.cpp src/codex_account_refresh.cpp)
 codex_target(codex_quota_helper)
@@ -191,15 +198,18 @@ logonomic_cli_addon_package_platform(CODEX_PLATFORM)
 set(CODEX_EXECUTABLE_SUFFIX "${CMAKE_EXECUTABLE_SUFFIX}")
 configure_file(package/logonomic-cli-addon.json.in generated/logonomic-cli-addon.json @ONLY)
 set(CODEX_QTBASE_SOURCE "" CACHE PATH "qtbase source matching the selected runtime (notices)")
+set(CODEX_QTWEBSOCKETS_SOURCE "" CACHE PATH "qtwebsockets source matching the selected runtime (notices)")
 set(CODEX_RUNTIME_NOTICES_DIRECTORY "" CACHE PATH "External runtime notices by library filename")
 set(CODEX_LINUX_RUNTIME_MATERIAL "" CACHE FILEPATH "Selected Qt/runtime input provenance")
 logonomic_cli_addon_add_qt_package(codex_package logonomic.cli.codex CODEX_PACKAGE_DIRECTORY
     QTBASE_SOURCE "${CODEX_QTBASE_SOURCE}"
+    QTWEBSOCKETS_SOURCE "${CODEX_QTWEBSOCKETS_SOURCE}"
+    QT_MODULES Network WebSockets
     RUNTIME_NOTICES "${CODEX_RUNTIME_NOTICES_DIRECTORY}"
     LINUX_RUNTIME_MATERIAL "${CODEX_LINUX_RUNTIME_MATERIAL}"
     EXTRA_FILES LICENSE notices/LICENSE
     ADAPTER codex_adapter
-    HELPERS codex_helper codex_pet_helper codex_launch_bridge codex_quota_helper
+    HELPERS codex_helper codex_pet_helper codex_launch_bridge codex_chat_relay codex_quota_helper
     INDEX_ARGUMENTS
         --third-party "assets/openai.svg" "notices/lobe_icons_mit.txt"
             "provenance/lobe_icons.json"
@@ -245,15 +255,10 @@ add_test(NAME codex_conversation_tests COMMAND codex_conversation_tests)
 set_tests_properties(codex_conversation_tests PROPERTIES TIMEOUT 30)
 add_executable(codex_chat_tests tests/codex_chat_tests.cpp)
 target_link_libraries(codex_chat_tests PRIVATE codex_provider)
-if(codex_sqlite_include)
-    target_include_directories(codex_chat_tests PRIVATE "${codex_sqlite_include}")
-elseif(TARGET SQLite::SQLite3)
-    target_link_libraries(codex_chat_tests PRIVATE SQLite::SQLite3)
-endif()
 codex_target(codex_chat_tests)
-add_dependencies(codex_chat_tests codex_fake_cli)
-add_test(NAME codex_chat_tests COMMAND codex_chat_tests "$<TARGET_FILE:codex_fake_cli>")
-set_tests_properties(codex_chat_tests PROPERTIES TIMEOUT 30)
+add_dependencies(codex_chat_tests codex_fake_cli codex_package)
+add_test(NAME codex_chat_tests COMMAND codex_chat_tests "${CODEX_PACKAGE_DIRECTORY}" "$<TARGET_FILE:codex_fake_cli>")
+set_tests_properties(codex_chat_tests PROPERTIES TIMEOUT 60)
 add_executable(codex_resume_tests tests/codex_resume_tests.cpp)
 target_link_libraries(codex_resume_tests PRIVATE codex_provider)
 if(MINGW)
@@ -281,7 +286,8 @@ endif()
 codex_target(codex_terminal_identity_tests)
 add_test(NAME codex_terminal_identity_tests COMMAND codex_terminal_identity_tests)
 set_tests_properties(codex_terminal_identity_tests PROPERTIES TIMEOUT 30)
-add_executable(codex_fake_cli tests/codex_fake_cli.cpp)
+add_executable(codex_fake_cli tests/codex_fake_cli.cpp tests/codex_chat_native_fixture.cpp)
+target_link_libraries(codex_fake_cli PRIVATE Qt6::WebSockets)
 add_dependencies(codex_resume_tests codex_fake_cli)
 codex_target(codex_fake_cli)
 set_target_properties(codex_fake_cli PROPERTIES OUTPUT_NAME codex)

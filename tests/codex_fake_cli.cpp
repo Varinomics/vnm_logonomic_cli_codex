@@ -2,6 +2,7 @@
 #include <logonomic_cli_addon/package_source.h>
 
 #include "codex_current_account_fixture.h"
+#include "codex_chat_native_fixture.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -148,6 +149,7 @@ std::vector<std::string> received_arguments([[maybe_unused]] int argc, [[maybe_u
 
 int main(int argc, char** argv)
 {
+    if (const auto result = codex_chat_native_fixture(argc, argv)) return *result;
     if (const char* receipt = std::getenv("CODEX_FIXTURE_RECEIPT")) {
         Json arguments = Json::array();
         for (const auto& argument : received_arguments(argc, argv)) {
@@ -217,6 +219,9 @@ int main(int argc, char** argv)
                 : "Usage: codex [OPTIONS] [PROMPT]\n       codex [OPTIONS] <COMMAND> [ARGS]\n");
             if (!std::getenv("CODEX_FIXTURE_NO_READ_ONLY")) {
                 std::cout << "--sandbox read-only --ignore-rules\n";
+            }
+            if (std::getenv("CODEX_FIXTURE_RICH_CHAT")) {
+                std::cout << "--remote <URI> --remote-auth-token-env <NAME> --listen <URI>\n";
             }
             return 0;
         }

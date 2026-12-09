@@ -19,7 +19,7 @@
 #include <logonomic_cli_addon/session_contracts.h>
 #include <logonomic_cli_addon/startup_observer.h>
 
-#include <vnm_filesystem_observation.h>
+#include <QCoreApplication>
 
 #include <exception>
 #include <string_view>
@@ -161,8 +161,9 @@ void invoke(addon::Invocation_context& context, codex::Chat_provider& chat)
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    QCoreApplication application(argc, argv);
     addon::Adapter_runtime_options options;
     options.adapter_name    = "codex-addon";
     options.adapter_version = LOGONOMIC_CLI_ADDON_ADAPTER_VERSION;
@@ -198,8 +199,7 @@ int main()
         {addon::k_usage_repository_attribution_capability_id, addon::k_usage_repository_attribution_version},
         {addon::k_usage_session_capability_id, addon::k_usage_session_version},
     };
-    const auto observation_service = std::make_shared<vnm::filesystem_observation::Service>();
-    codex::Chat_provider chat(observation_service);
+    codex::Chat_provider chat;
     addon::Adapter_runtime runtime(std::move(options));
     runtime.set_invoke_handler([&](auto& context) { invoke(context, chat); });
     return runtime.run();
