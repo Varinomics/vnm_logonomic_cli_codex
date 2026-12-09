@@ -12,7 +12,7 @@ The two scenarios have separate results:
 | Scenario | Native peer assertions |
 | --- | --- |
 | `lifecycle_no_turn` | Zero Responses POSTs and no elicitation or app action. The host separately proves header toggling, explicit live selection, retained A across terminal `/new`, and shutdown. |
-| `typed_local_services` | A preliminary plain assistant turn uses one loopback Responses POST before terminal `/new`; the host waits for a completed native assistant item and the rendered preliminary marker on A. While rich chat remains hidden, the terminal submits a distinct prompt on B, producing a second POST whose native `thread-id` differs from A. The native tool turn on retained A uses two more POSTs. The MCP peer receives integer `7` and boolean `true` from the form, then integer `8` and boolean `true` from the app with the original native thread ID. The app resource is read intact; no retired-frame action reaches the peer. |
+| `typed_local_services` | Four foreground Responses POSTs retain A/B/A/A identity: the preliminary assistant turn on A, the terminal probe on distinct B after `/new`, and the native tool turn plus continuation on retained A. The stock TUI also makes exactly two separate title requests for the first prompts on A and B. The host waits for a completed native assistant item and the rendered preliminary marker on A before hiding rich chat and submitting the B probe. The MCP peer receives integer `7` and boolean `true` from the form, then integer `8` and boolean `true` from the app with the original native thread ID. The app resource is read intact; no retired-frame action reaches the peer. |
 
 The host's real Qt input and current-document observations provide the UI
 oracle. Peer receipts provide the independent native oracle. A fixture process
@@ -98,15 +98,16 @@ Native events have strictly increasing `sequence`, an `event` name, and `data`:
 | --- | --- |
 | `mcp_initialized` | `protocol_version`, native `elicitation` capability, and child `pid`. Multiple native thread environments may initialize separate children. |
 | `responses_request` | `count`, bounded native `thread_id` header, request `sha256`. Counts every inference POST with a valid native thread header, including an unexpected request that fails the scenario. The request counter also counts a POST rejected for a missing or invalid thread header. |
+| `responses_title` | Separate title `count`, temporary `thread_id`, canonical `thread_source`, exact `source_prompt` and title `prompt`, native output `format`, empty `tools`, and the associated total `responses_request` count. Emitted only after the frozen stock title contract is validated. |
 | `native_tool_selected` | Actual advertised `name` and optional `namespace`; the script does not fabricate a tool call name. |
 | `show_tool_call` | Native `name` and `arguments`. The MCP server then issues ordinary `elicitation/create`. |
 | `elicitation_response` | Native `action`, untouched JSON `content`, and global event `count`. Integer/boolean types are checked exactly. |
 | `resource_read` | Native `uri`, byte count, and SHA-256 of the returned HTML. |
 | `widget_call` | Untouched `arguments`, native `_meta.threadId` as `thread_id`, and global event `count`. |
 | `widget_late_attempt` | Same fields as `widget_call`, only when a schema-valid `late:true` call actually reaches MCP. Any occurrence fails the scenario. This is not the browser's teardown witness. |
-| `responses_established` | `established_marker`, `model_posts:1`; emitted after the preliminary SSE write. It proves only that the local response was written. The host must separately observe a completed native assistant item and the rendered preliminary marker before terminal `/new`. |
-| `terminal_switched` | `original_thread_id`, `destination_thread_id`, `prompt`; emitted after POST 2 validates the exact latest user message and native `thread-id` for a distinct B. Stock TUI adopts the new thread only after awaiting the navigation detach, so this witnesses a terminal turn after that handoff. It does not claim that A was unloaded or that an upstream unsubscribe occurred. |
-| `responses_final` | `final_marker`, `model_posts`; emitted after the final SSE write. Actual frontend rendering remains a separate host assertion. |
+| `responses_established` | `established_marker`, `model_posts:1`; the count identifies foreground stage 1 and the receipt is emitted after its SSE write. It proves only that the local response was written. The host must separately observe a completed native assistant item and the rendered preliminary marker before terminal `/new`. |
+| `terminal_switched` | `original_thread_id`, `destination_thread_id`, `prompt`; emitted after foreground POST 2 validates the exact latest user message and native `thread-id` for a distinct B. Stock TUI adopts the new thread only after awaiting the navigation detach, so this witnesses a terminal turn after that handoff. It does not claim that A was unloaded or that an upstream unsubscribe occurred. |
+| `responses_final` | `final_marker`, `model_posts:4`; the count identifies foreground stage 4 and the receipt is emitted after its SSE write. Actual frontend rendering remains a separate host assertion. |
 | `mcp_failure` | Bounded `reason`; sticky scenario failure. |
 
 After the host's UI and native oracles pass, send:
@@ -116,16 +117,40 @@ After the host's UI and native oracles pass, send:
 ```
 
 The typed scenario requires the original native thread ID from the actual
-selection, exactly four Responses POSTs, one preliminary response receipt,
-one terminal-switch receipt, and one final response receipt. The observed
-native header on POSTs 1, 3, and 4 must be A; POST 2 must identify a distinct B.
+selection, exactly four foreground Responses POSTs, two native title POSTs,
+one preliminary response receipt, one terminal-switch receipt, and one final
+response receipt. The observed native header on foreground POSTs 1, 3, and 4
+must be A; foreground POST 2 must identify a distinct B.
 The host-provided selected thread must match the observed A. Once provided,
 the expected thread ID cannot change.
 The zero-turn scenario omits it.
 The result echoes `id` and `command`, with `type:"result"`, `ok`, `errors`,
-`counters`, and `receipts_sha256`. Counters are `responses_requests`,
-`catalog_reads`, `elicitation_responses`, `widget_calls`,
+`counters`, and `receipts_sha256`. Counters are `responses_requests` (all POSTs),
+`foreground_responses_requests`, `title_responses_requests`, `catalog_reads`,
+`elicitation_responses`, `widget_calls`,
 `widget_late_attempts`, `resource_reads`, and `native_events`.
+
+The stock TUI generates automatic titles in ephemeral threads through the
+same model provider. Those requests may interleave with the four foreground
+requests, so their arrival order cannot select a foreground stage. The peer
+recognizes only canonical
+`client_metadata["x-codex-turn-metadata"]` with `thread_source:"thread_title"`
+and a `thread_id` matching the HTTP header. It also requires the frozen
+one-title JSON schema, strict output, no advertised tools, and the exact
+automatic title prompt for the preliminary or terminal-switch prompt. Each
+source prompt has one title request, with distinct temporary IDs disjoint
+from A and B. It returns a bounded JSON title through the same Responses SSE
+encoding used by foreground messages. Unknown, malformed, repeated, or excess
+inference remains a sticky failure. The zero-turn scenario still permits no
+inference of either kind.
+
+Before `assert_scenario`, the supervisor joins the asynchronous title responses
+for at most five seconds, bounded by the remaining fixture lifetime and below
+the host's existing eight-second command budget. The HTTP thread remains live
+and no state lock is held across that wait. Both title SSE writes must finish;
+any sticky failure wakes the supervisor immediately. Expiry records an explicit
+failure rather than treating unfinished title work as success. `finish` still
+stops HTTP admission, drains the current request, and rechecks the full receipts.
 
 The host next completes original-view retirement, rejects the old app's late
 request, closes the real terminal, and waits for its owned product tree to
@@ -189,6 +214,15 @@ The Responses function call's optional namespace is defined in
 validate the latest user prompt. Native HTTP thread identity comes from
 `codex-api/src/requests/headers.rs` and `core/src/client.rs`; the terminal
 handoff ordering comes from `tui/src/app/session_lifecycle.rs`.
+Automatic titles and their prompt/schema come from `tui/src/app/thread_title.rs`;
+`tui/src/temporary_structured_request.rs` sets the ephemeral `thread_title`
+source and disables tools. `protocol/src/protocol.rs` serializes that source
+as a string, `core/src/responses_metadata.rs` places it in canonical request
+metadata, and `codex-api/src/common.rs` defines the output-format wire shape.
+The strict schema flag comes from `core/src/session/turn.rs`; the temporary
+title is not a Guardian session. The focused `codex_native_chat_fixture_tests`
+regression exercises these source-defined requests and the unchanged
+foreground stages and rejection boundaries without substituting for a native run.
 Only actual execution through the maintained
 actual-main gate establishes native integration; inert script checks and
 protocol stand-ins do not.

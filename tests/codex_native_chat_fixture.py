@@ -26,12 +26,23 @@ MAX_CONTROL = 64 * 1024
 MAX_NATIVE = 4 * 1024 * 1024
 MAX_EVENTS = 512
 MAX_LIFETIME = 240
+MAX_TITLE_WAIT = 5
 SHOW_TOOL = "logonomic_rich_fixture"
 ACTION_TOOL = "logonomic_rich_action"
 SERVER_NAME = "logonomic_native_fixture"
 FORM_TITLE = "Native typed answer"
 FORM_VALUE = {"count": 7, "confirmed": True}
 ACTION_VALUE = {"count": 8, "confirmed": True}
+# The frozen stock TUI uses this structured, tool-free request for each first prompt.
+TITLE_PREFIX = (
+    "Generate a concise, single-line task title of at most 36 characters and under five words where possible. "
+    "Start with an imperative verb. Capitalize only the first word unless the user's language, proper nouns, "
+    "acronyms, or code terms require otherwise. Preserve ticket references exactly. Write in the user's language. "
+    "Do not use quotes, markdown, or trailing punctuation. Do not answer the request.\n\nUser prompt:\n")
+TITLE_FORMAT = {"type": "json_schema", "strict": True, "name": "codex_output_schema",
+                "schema": {"type": "object", "properties": {
+                    "title": {"type": "string", "minLength": 1, "maxLength": 36}},
+                    "required": ["title"], "additionalProperties": False}}
 ASSETS = Path(__file__).with_name("native_chat")
 OUTPUT_LOCK = threading.Lock()
 
@@ -147,7 +158,9 @@ class State:
         self.lock = threading.RLock()
         self.events = []
         self.errors = []
+        self.titles_ready = threading.Event()
         self.model_posts = 0
+        self.foreground_posts = 0
         self.catalog_reads = 0
         self.expected_thread_id = None
         self.original_thread_id = None
@@ -176,6 +189,13 @@ class State:
         with self.lock:
             if len(self.errors) < 32:
                 self.errors.append(str(reason)[:1024])
+            self.titles_ready.set()
+
+    def await_titles(self, deadline):
+        # Only the supervisor waits; the HTTP thread must keep admitting titles.
+        if self.scenario == "typed_local_services" and not self.titles_ready.wait(
+                max(0, deadline - time.monotonic())):
+            self.fail("native title responses did not finish before the assertion deadline")
 
     def records(self, name):
         return [entry["data"] for entry in self.events if entry["event"] == name]
@@ -195,12 +215,16 @@ class State:
             established = self.records("responses_established")
             switched = self.records("terminal_switched")
             final = self.records("responses_final")
+            titles = self.records("responses_title")
             if self.scenario == "lifecycle_no_turn":
                 if self.model_posts != 0 or forms or actions or late:
                     errors.append("zero-turn lifecycle caused inference or a native action")
             else:
-                if self.model_posts != 4 or len(established) != 1 or len(switched) != 1 or len(final) != 1:
+                if self.foreground_posts != 4 or len(established) != 1 or len(switched) != 1 or len(final) != 1:
                     errors.append("the established, switched, and native tool turns did not finish their four local Responses requests")
+                if self.model_posts != 6 or len(titles) != 2 or {
+                        title["source_prompt"] for title in titles} != {self.establish_prompt, self.switch_prompt}:
+                    errors.append("the two stock title requests did not accompany exactly four foreground requests")
                 if not self.expected_thread_id or self.expected_thread_id != self.original_thread_id:
                     errors.append("the observed original native thread does not match the selected conversation")
                 if len(forms) != 1 or forms[0].get("action") != "accept" or not typed_equal(forms[0].get("content"), FORM_VALUE):
@@ -216,6 +240,7 @@ class State:
                 if late:
                     errors.append("a retired app frame reached the native action tool")
             counters = {"responses_requests": self.model_posts, "catalog_reads": self.catalog_reads,
+                        "foreground_responses_requests": self.foreground_posts, "title_responses_requests": len(titles),
                         "elicitation_responses": len(forms), "widget_calls": len(actions),
                         "widget_late_attempts": len(late), "resource_reads": len(resources),
                         "native_events": len(self.events)}
@@ -258,16 +283,87 @@ def current_user_prompt(request):
     raise ValueError("native Responses input has no current user prompt")
 
 
+def response_stream(identifier, item):
+    response = {"id": identifier, "object": "response", "status": "completed", "output": [item],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+    events = [{"type": "response.created", "response": {"id": identifier, "status": "in_progress", "output": []}}]
+    if item["type"] == "message":
+        pending = {**item, "status": "in_progress", "content": []}
+        events.extend([
+            {"type": "response.output_item.added", "output_index": 0, "item": pending},
+            {"type": "response.content_part.added", "output_index": 0, "item_id": item["id"],
+             "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}},
+        ])
+        text = item["content"][0]["text"]
+        for part in (text[:len(text) // 2], text[len(text) // 2:]):
+            events.append({"type": "response.output_text.delta", "item_id": item["id"],
+                           "output_index": 0, "content_index": 0, "delta": part})
+        events.append({"type": "response.output_text.done", "item_id": item["id"],
+                       "output_index": 0, "content_index": 0, "text": text})
+    events.extend([{"type": "response.output_item.done", "output_index": 0, "item": item},
+                   {"type": "response.completed", "response": response}])
+    return b"".join(b"event: " + event["type"].encode() + b"\ndata: " + encoded(event) + b"\n\n" for event in events)
+
+
+def native_turn_metadata(request):
+    metadata = request.get("client_metadata", {})
+    require(isinstance(metadata, dict), "native Responses client metadata is not an object")
+    value = metadata.get("x-codex-turn-metadata")
+    if value is None:
+        return {}
+    require(isinstance(value, str), "native turn metadata is not an encoded object")
+    return object_json(value)
+
+
+def title_response(state, request, thread_id, metadata):
+    require(metadata.get("thread_id") == thread_id, "native title metadata changed its thread identity")
+    text = request.get("text")
+    require(isinstance(text, dict), "native title output schema is missing")
+    text_format = text.get("format")
+    # Canonical JSON preserves booleans and numbers that Python equality conflates.
+    require(isinstance(text_format, dict) and
+            json.dumps(text_format, sort_keys=True, allow_nan=False) ==
+            json.dumps(TITLE_FORMAT, sort_keys=True, allow_nan=False), "native title output schema changed")
+    require(request.get("tools") == [], "native title request advertised tools")
+    prompt = current_user_prompt(request)
+    known = {TITLE_PREFIX + state.establish_prompt: (state.establish_prompt, "Establish native chat"),
+             TITLE_PREFIX + state.switch_prompt: (state.switch_prompt, "Switch native chat")}
+    require(prompt in known, "native title prompt does not match either first foreground prompt")
+    source_prompt, title = known[prompt]
+    titles = state.records("responses_title")
+    require(len(titles) < 2 and all(value["source_prompt"] != source_prompt for value in titles),
+            "native title request repeated a foreground prompt")
+    require(all(value["thread_id"] != thread_id for value in titles), "native title reused another temporary thread")
+    require(thread_id != state.original_thread_id and all(
+            value["destination_thread_id"] != thread_id for value in state.records("terminal_switched")),
+            "native title reused a foreground thread")
+    state.record("responses_title", {"count": len(titles) + 1, "thread_id": thread_id,
+        "thread_source": metadata["thread_source"], "source_prompt": source_prompt, "prompt": prompt,
+        "format": text_format, "tools": request["tools"], "responses_request": state.model_posts})
+    identifier = "title_" + state.fixture_id + "_" + str(len(titles) + 1)
+    item = {"type": "message", "id": "msg_" + identifier, "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": encoded({"title": title}).decode("utf-8"), "annotations": []}]}
+    return None, response_stream("resp_" + identifier, item)
+
+
 def responses_events(state, request, thread_id):
     with state.lock:
         state.model_posts += 1
-        step = state.model_posts
         require(isinstance(thread_id, str) and 0 < len(thread_id) <= 256, "native thread-id header is invalid")
-        state.record("responses_request", {"count": step, "thread_id": thread_id,
+        state.record("responses_request", {"count": state.model_posts, "thread_id": thread_id,
                                            "sha256": hashlib.sha256(encoded(request)).hexdigest()})
         require(state.scenario == "typed_local_services", "zero-turn scenario attempted inference")
-        require(step <= 4, "unexpected additional inference request")
+        require(state.model_posts <= 6, "unexpected additional inference request")
         require(request.get("stream") is True, "native Responses request is not streaming")
+        metadata = native_turn_metadata(request)
+        if metadata.get("thread_source") == "thread_title":
+            return title_response(state, request, thread_id, metadata)
+        require(metadata.get("thread_source") in (None, "user"), "unexpected native foreground thread source")
+        require(all(value["thread_id"] != thread_id for value in state.records("responses_title")),
+                "foreground request reused a native title thread")
+        state.foreground_posts += 1
+        step = state.foreground_posts
+        require(step <= 4, "unexpected additional foreground inference request")
         if step == 1:
             require(current_user_prompt(request) == state.establish_prompt, "preliminary composer prompt is missing")
             state.original_thread_id = thread_id
@@ -308,26 +404,7 @@ def responses_events(state, request, thread_id):
                     "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "text": final_text, "annotations": []}]}
         identifier = "resp_" + state.fixture_id + "_" + str(step)
-        response = {"id": identifier, "object": "response", "status": "completed", "output": [item],
-                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
-        events = [{"type": "response.created", "response": {"id": identifier, "status": "in_progress", "output": []}}]
-        if item["type"] == "message":
-            pending = {**item, "status": "in_progress", "content": []}
-            events.extend([
-                {"type": "response.output_item.added", "output_index": 0, "item": pending},
-                {"type": "response.content_part.added", "output_index": 0, "item_id": item["id"],
-                 "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}},
-            ])
-            text = item["content"][0]["text"]
-            for part in (text[:len(text) // 2], text[len(text) // 2:]):
-                events.append({"type": "response.output_text.delta", "item_id": item["id"],
-                               "output_index": 0, "content_index": 0, "delta": part})
-            events.append({"type": "response.output_text.done", "item_id": item["id"],
-                           "output_index": 0, "content_index": 0, "text": text})
-        events.extend([{"type": "response.output_item.done", "output_index": 0, "item": item},
-                       {"type": "response.completed", "response": response}])
-        return step, b"".join(b"event: " + event["type"].encode() + b"\ndata: " + encoded(event) + b"\n\n"
-                              for event in events)
+        return step, response_stream(identifier, item)
 
 
 class Local_services(BaseHTTPRequestHandler):
@@ -393,6 +470,10 @@ class Local_services(BaseHTTPRequestHandler):
                     state.record("responses_established", {"established_marker": state.established_marker, "model_posts": step})
                 elif step == 4:
                     state.record("responses_final", {"final_marker": state.final_marker, "model_posts": step})
+                elif step is None:
+                    with state.lock:
+                        if len(state.records("responses_title")) == 2:
+                            state.titles_ready.set()
         except Exception as error:
             state.fail(error)
             try:
@@ -460,7 +541,8 @@ def serve(options):
                          "resource_bytes": len(state.resource_bytes),
                          "resource_sha256": hashlib.sha256(state.resource_bytes).hexdigest()}))
         seen = set()
-        for request in input_records(time.monotonic() + MAX_LIFETIME):
+        deadline = time.monotonic() + MAX_LIFETIME
+        for request in input_records(deadline):
             require(request.get("version") == VERSION and request.get("fixture_id") == state.fixture_id,
                     "invalid supervisor identity")
             identity = request.get("id")
@@ -476,6 +558,8 @@ def serve(options):
                 server.server_close()
                 worker.join(timeout=2)
                 require(not worker.is_alive(), "local services did not finish")
+            else:
+                state.await_titles(min(deadline, time.monotonic() + MAX_TITLE_WAIT))
             result = state.assertions(request.get("expected_thread_id"))
             if command == "assert_scenario":
                 state.asserted = state.asserted or result["ok"]

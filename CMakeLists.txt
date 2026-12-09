@@ -338,6 +338,9 @@ set_tests_properties(codex_usage_host_tests PROPERTIES TIMEOUT 120)
 add_test(NAME codex_package_validation COMMAND logonomic_cli_addon_validate "${CODEX_PACKAGE_DIRECTORY}" --platform "${CODEX_PLATFORM}")
 add_test(NAME codex_package_conformance COMMAND logonomic_cli_addon_conformance "${CODEX_PACKAGE_DIRECTORY}")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME codex_native_chat_fixture_tests COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/codex_native_chat_fixture_tests.py")
+set_tests_properties(codex_native_chat_fixture_tests PROPERTIES TIMEOUT 10)
 add_test(NAME codex_account_identity_tests COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/codex_account_identity_tests.py"
     "${CODEX_PACKAGE_DIRECTORY}/adapter/codex_adapter${CODEX_EXECUTABLE_SUFFIX}")
