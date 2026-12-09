@@ -1,0 +1,27 @@
+{
+  "version": "0.172.0-alpha.2",
+  "repository": "openai/codex",
+  "tag": "rust-v0.172.0-alpha.2",
+  "release_id": 451552285,
+  "release_immutable": false,
+  "source_commit": "3abf31016e5dce07567454292571151829135df0",
+  "source_tree": "d0d0733111cd8a949fd281398ff7ca3cab981c3e",
+  "annotated_tag": "5bebcbdd57f8479285f64833dbc359e3ec49efcb",
+  "archive": {
+    "asset_id": 768273858,
+    "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+    "url": "https://github.com/openai/codex/releases/download/rust-v0.172.0-alpha.2/codex-x86_64-unknown-linux-musl.tar.gz",
+    "size": 124941112,
+    "sha256": "65a1b2a60fb8c4190d9be43bd895654e92e698afb2b37cab8b8ec77d8405289c"
+  },
+  "executable": {
+    "archive_member": "codex-x86_64-unknown-linux-musl",
+    "archive_member_count": 1,
+    "size": 320253624,
+    "sha256": "b8c20a7af7f4608bd02dea61981fa42de10e49101ae19bfa9bff1ed6bc400ec0",
+    "mode": "0755",
+    "format": "ELF64 little-endian x86_64"
+  },
+  "role": "Frozen auxiliary input for the maintained Linux integration gate; not a production provider version ceiling.",
+  "distinct_earlier_source_inspection": "839e4aa62184a81d2b38ae866a64c4966a51b9b8"
+}

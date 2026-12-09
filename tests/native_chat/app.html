@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Native chat fixture</title>
+  <style>
+    :root { color-scheme: light dark; font: 15px system-ui, sans-serif; }
+    body { margin: 12px; background: Canvas; color: CanvasText; }
+    p { margin: 0 0 12px; }
+    button { padding: 9px 16px; border: 1px solid ButtonBorder; border-radius: 6px;
+      font: inherit; color: ButtonText; background: ButtonFace; }
+    button:focus-visible { outline: 2px solid Highlight; outline-offset: 3px; }
+    output { display: block; margin-top: 12px; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <p>Native MCP app</p>
+  <button id="native-fixture-action" type="button" disabled>Send typed action</button>
+  <output id="status" aria-live="polite">Initializing</output>
+  <script>
+  (() => {
+    "use strict";
+    const fixtureId = "@@FIXTURE_ID@@";
+    const documentId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, "0")).join("");
+    const button = document.getElementById("native-fixture-action");
+    const statusNode = document.getElementById("status");
+    const pending = new Map();
+    let sequence = 0;
+    let initialized = false;
+    let retiring = false;
+    let actionCount = 0;
+    let toolResult = null;
+    let actionResult = null;
+    let observationNonce = null;
+    let lateAttempted = false;
+    const send = message => parent.postMessage({ jsonrpc: "2.0", ...message }, "vnm-ui://sandbox");
+    const status = text => { statusNode.textContent = text; };
+    const request = (method, params) => new Promise((resolve, reject) => {
+      const id = `fixture-${documentId}-${++sequence}`;
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error("Native reply timed out")); }, 15000);
+      pending.set(id, { resolve, reject, timer });
+      send({ id, method, params });
+    });
+
+    // This handler observes DOM and native app state only. It never performs
+    // input, sends a tool request, or edits a form on the observer's behalf.
+    const observe = params => {
+      if (params?.version !== 1 || params.fixture_id !== fixtureId ||
+          typeof params.nonce !== "string" || params.nonce.length > 128 ||
+          typeof params.request_id !== "string" || params.request_id.length > 128) return;
+      observationNonce = params.nonce;
+      const rect = button.getBoundingClientRect();
+      const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
+      const right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom);
+      const hit = right > left && bottom > top ? document.elementFromPoint((left + right) / 2, (top + bottom) / 2) : null;
+      const style = getComputedStyle(button);
+      send({ method: "logonomic.test/app-observation", params: {
+        version: 1, fixture_id: fixtureId, nonce: params.nonce, request_id: params.request_id,
+        document_id: documentId,
+        button: { id: button.id, rect: { x: left, y: top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) },
+          enabled: !button.disabled && !retiring,
+          visible: style.visibility === "visible" && style.display !== "none" && Number(style.opacity) > 0 &&
+            (hit === button || (hit !== null && button.contains(hit))),
+          focused: document.activeElement === button },
+        viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio, scroll_x: scrollX, scroll_y: scrollY },
+        status: statusNode.textContent, initialized, tool_result: toolResult, action_result: actionResult,
+        action_count: actionCount, late_attempted: lateAttempted,
+      } });
+    };
+
+    addEventListener("message", event => {
+      if (event.source !== parent || event.origin !== "vnm-ui://sandbox" || event.data?.jsonrpc !== "2.0") return;
+      const data = event.data;
+      if (data.method === "logonomic.test/app-observe") {
+        observe(data.params);
+      } else if (Object.hasOwn(data, "id") && !data.method) {
+        const completion = pending.get(data.id);
+        if (!completion) return;
+        pending.delete(data.id);
+        clearTimeout(completion.timer);
+        if (data.error) completion.reject(new Error(data.error.message || "Native request failed"));
+        else completion.resolve(data.result);
+      } else if (data.method === "ui/notifications/tool-result") {
+        toolResult = data.params;
+      } else if (data.method === "ui/resource-teardown") {
+        retiring = true;
+        lateAttempted = true;
+        button.disabled = true;
+        status("Retiring");
+        // The normal app request is schema-valid. Its absence at the native
+        // peer must follow from retired authority, not argument rejection.
+        if (observationNonce !== null) send({ method: "logonomic.test/app-teardown-observation", params: {
+          version: 1, fixture_id: fixtureId, nonce: observationNonce, document_id: documentId,
+          teardown_request_id: data.id, late_attempted: true, action_count: actionCount,
+        } });
+        send({ id: `late-${documentId}-${++sequence}`, method: "tools/call",
+          params: { name: "logonomic_rich_action", arguments: { count: 8, confirmed: true, late: true } } });
+        send({ id: data.id, result: {} });
+      } else if (data.method === "ping") {
+        send({ id: data.id, result: {} });
+      }
+    });
+
+    button.addEventListener("click", async () => {
+      if (!initialized || retiring || button.disabled) return;
+      button.disabled = true;
+      actionCount += 1;
+      status("Waiting for native result");
+      try {
+        actionResult = await request("tools/call", {
+          name: "logonomic_rich_action", arguments: { count: 8, confirmed: true },
+        });
+        status("Native action received");
+      } catch (error) {
+        status(error.message);
+      }
+    });
+
+    request("ui/initialize", { appInfo: { name: "Native chat fixture", version: "1" },
+      appCapabilities: {}, protocolVersion: "2026-01-26" }).then(result => {
+      if (retiring) return;
+      initialized = true;
+      send({ method: "ui/notifications/initialized", params: {} });
+      button.disabled = !result?.hostCapabilities?.serverTools;
+      status(button.disabled ? "Native action unavailable" : "Native app ready");
+      send({ method: "ui/notifications/size-changed", params: { height: 150 } });
+    }).catch(error => status(error.message));
+  })();
+  </script>
+</body>
+</html>

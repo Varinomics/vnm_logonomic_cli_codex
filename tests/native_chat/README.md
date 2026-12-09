@@ -1,0 +1,181 @@
+# Native chat integration peers
+
+These resources support Logonomic's Linux
+`logonomic_actual_main_codex_chat_tests`. The actual application owns launcher
+admission, its installed provider, the original terminal PTY, the stock Codex
+relay/app-server/TUI tree, the authenticated presentation, and browser input.
+This directory supplies only a disposable native configuration, a loopback
+Responses endpoint, a normal stdio MCP server, and its HTML app.
+
+The two scenarios have separate results:
+
+| Scenario | Native peer assertions |
+| --- | --- |
+| `lifecycle_no_turn` | Zero Responses POSTs and no elicitation or app action. The host separately proves header toggling, explicit live selection, retained A across terminal `/new`, and shutdown. |
+| `typed_local_services` | One native tool turn uses two loopback Responses POSTs. The MCP peer receives integer `7` and boolean `true` from the form, then integer `8` and boolean `true` from the app with the original native thread ID. The app resource is read intact; no retired-frame action reaches the peer. |
+
+The host's real Qt input and current-document observations provide the UI
+oracle. Peer receipts provide the independent native oracle. A fixture process
+exit, an emitted final response, or a displayed success message alone cannot
+pass the integration test. Screenshots remain provisional visual evidence.
+
+## Invocation and custody
+
+After verifying the installed provider package and admitting the exact stock
+binary from `stock.json`, the host supervisor runs:
+
+```sh
+python3 -B tests/codex_native_chat_fixture.py serve \
+  --scenario typed_local_services \
+  --directory /absolute/new/scenario-directory \
+  --stock-executable /absolute/admitted/stock/codex \
+  --fixture-id 0123456789abcdef0123456789abcdef
+```
+
+The directory must be new and absolute. The host chooses a unique 32-character
+lowercase hexadecimal fixture ID for each scenario and passes the same ID to
+the guarded browser observer. It owns the fixture process, product process
+tree, temporary directory, and retained evidence. `serve` does not launch a
+product adapter, relay, app-server, TUI, browser, or standalone substitute.
+
+The fixture hashes the stock executable before invoking its bounded
+`--version`, `--help`, and `app-server --help` probes. It checks the remote TUI
+and stdio options and reports their output digests. The host's earlier intake
+also verifies the archive's asset ID, size, digest, and sole regular member.
+The release is not immutable; the version URL alone is insufficient.
+
+The generated `profile/config.toml` selects only the loopback Responses
+provider, disables provider authentication and inference WebSockets, disables
+model retries, and configures the native stdio MCP child. Update checks,
+analytics, and feedback uploads are disabled in this disposable profile.
+The normal trusted workspace, read-only sandbox, and on-request approval
+policy remain explicit. The fixture does not create a credential file or
+replace the product's profile/account/grant admission.
+
+Stock Codex starts this script's `mcp --config /absolute/private/mcp.json`
+mode through that ordinary native configuration. Its stdout contains only
+native JSON-RPC. A private receipt token lets that child report the values it
+actually receives to the parent loopback service. The token is stored in a
+private file and is omitted from stdout and the ready record.
+
+## Supervisor protocol
+
+Stdin and stdout use UTF-8 JSON objects separated by newlines. Records are at
+most 64 KiB; IDs are nonempty strings of at most 128 characters. Each supervisor
+command ID is unique. The fixture accepts at most 16 commands and retains at
+most 512 ordered native events. Native MCP and Responses input records are
+bounded to 4 MiB. HTTP reads time out after 10 seconds, receipt posts after five,
+stock probes after ten each, and each active fixture process after 240 seconds.
+The outer CTest owns the total 300-second bound across both scenarios.
+
+Every stdout record carries:
+
+```json
+{"version":1,"fixture_id":"0123456789abcdef0123456789abcdef","scenario":"typed_local_services","type":"ready"}
+```
+
+The ready record also contains:
+
+| Field | Meaning |
+| --- | --- |
+| `profile_path`, `working_directory` | New absolute native profile and workspace paths. |
+| `stock_executable` | The admitted executable, normally named `codex` by intake. |
+| `launcher_environment` | `CODEX_HOME`, a `PATH` prefixed by the admitted executable and Python directories, and loopback proxy exclusions. The host still owns its normal effective environment and launcher. |
+| `stock_receipt` | Exact version output, source commit, asset ID, executable digest, and help-output digests. |
+| `expected.prompt` | `LOGONOMIC_NATIVE_CHAT_<fixture_id>`; enter it through the actual rich composer. |
+| `expected.server_name` | `logonomic_native_fixture`. |
+| `expected.form_title` | `Native typed answer`; field titles are `Count` and `Confirmed`. |
+| `expected.form_value` | `{"count":7,"confirmed":true}`. |
+| `expected.action_tool`, `expected.action_value` | `logonomic_rich_action` and `{"count":8,"confirmed":true}`. |
+| `expected.final_marker` | `LOGONOMIC_NATIVE_CHAT_COMPLETE_<fixture_id>`. |
+| `expected.resource_uri`, `resource_bytes`, `resource_sha256` | Exact native HTML identity; inert comment padding crosses a 32-KiB opaque resource read boundary. |
+
+Native events have strictly increasing `sequence`, an `event` name, and `data`:
+
+| Event | Data and interpretation |
+| --- | --- |
+| `mcp_initialized` | `protocol_version`, native `elicitation` capability, and child `pid`. Multiple native thread environments may initialize separate children. |
+| `responses_request` | `count`, request `sha256`. Counts every inference POST, including an unexpected request that fails the scenario. |
+| `native_tool_selected` | Actual advertised `name` and optional `namespace`; the script does not fabricate a tool call name. |
+| `show_tool_call` | Native `name` and `arguments`. The MCP server then issues ordinary `elicitation/create`. |
+| `elicitation_response` | Native `action`, untouched JSON `content`, and global event `count`. Integer/boolean types are checked exactly. |
+| `resource_read` | Native `uri`, byte count, and SHA-256 of the returned HTML. |
+| `widget_call` | Untouched `arguments`, native `_meta.threadId` as `thread_id`, and global event `count`. |
+| `widget_late_attempt` | Same fields as `widget_call`, only when a schema-valid `late:true` call actually reaches MCP. Any occurrence fails the scenario. This is not the browser's teardown witness. |
+| `responses_final` | `final_marker`, `model_posts`; emitted after the final SSE write. Actual frontend rendering remains a separate host assertion. |
+| `mcp_failure` | Bounded `reason`; sticky scenario failure. |
+
+After the host's UI and native oracles pass, send:
+
+```json
+{"version":1,"fixture_id":"0123456789abcdef0123456789abcdef","command":"assert_scenario","id":"assert-1","expected_thread_id":"native-original-thread-id"}
+```
+
+The typed scenario requires the original native thread ID from the actual
+selection. Once provided, it cannot change. The zero-turn scenario omits it.
+The result echoes `id` and `command`, with `type:"result"`, `ok`, `errors`,
+`counters`, and `receipts_sha256`. Counters are `responses_requests`,
+`catalog_reads`, `elicitation_responses`, `widget_calls`,
+`widget_late_attempts`, `resource_reads`, and `native_events`.
+
+The host next completes original-view retirement, rejects the old app's late
+request, closes the real terminal, and waits for its owned product tree to
+exit. It then sends `finish` with a fresh ID. `finish` stops HTTP admission,
+drains the current bounded request, and checks the full retained receipt set
+again. It requires an earlier successful `assert_scenario`. A successful
+finish result followed by exit zero is required. A failed finish exits one.
+Malformed input, stdin EOF without finish, or timeout is failure; an internal
+fatal result uses `id:null,command:"fatal"`. Startup failure before ready can
+exit one with stderr and no ready/result, which is also failure.
+
+## Native form and app
+
+The MCP show tool exposes an ordinary object form with required integer
+`count` and boolean `confirmed`. There are no defaults. The host enters
+`7` and explicitly checks the boolean through real browser input. The peer
+records the native accepted response before returning its original tool result.
+The fixture deliberately leaves the production adapter's uncertain mutation
+receipt unchanged; the independent native peer establishes consumption.
+
+The app uses the standard MCP Apps initialization handshake and normal
+`tools/call`. A real click on `native-fixture-action` sends the typed action
+once. The native result is stored in `action_result` and displayed. No hosted
+account, synthetic connector key, app resource-read action, or model call is
+needed for the button. The initial HTML still uses the native resource route
+and the production opaque-resource path through the host/browser.
+
+Read-only app observations use `logonomic.test/app-observe` and
+`logonomic.test/app-observation`. Requests require the exact parent source and
+`vnm-ui://sandbox` origin, version 1, fixture ID, nonce, and request ID. Replies
+preserve those fields and include a fresh `document_id`, button identity,
+clipped CSS bounds/enabled/visible/focused state, viewport dimensions and DPR,
+scroll offsets, `initialized`, `status`, `tool_result`, `action_result`,
+`action_count`, and `late_attempted`. The parent proxy and host additionally
+validate exact current frame, origin, opaque resource ID/version, and document.
+Observations never trigger input, mutate fields, or dispatch commands.
+
+On actual `ui/resource-teardown`, an already observed document emits
+`logonomic.test/app-teardown-observation` with version, fixture ID, cached nonce,
+document ID, the native JSON-RPC `teardown_request_id` without type conversion,
+`late_attempted:true`, and `action_count`. It then attempts a normal tools/call
+with `{"count":8,"confirmed":true,"late":true}` and acknowledges teardown.
+The optional boolean `late` is part of the native tool schema, so argument
+rejection cannot impersonate authority revocation. The host distinguishes
+capability-driven document replacement from final old-view retirement using
+its current phase and captured document identity. The native peer must record
+zero late calls in either case.
+
+## Source oracle
+
+`stock.json` records the frozen auxiliary input, not a production compatibility
+ceiling. Its official source is
+[`3abf31016e5dce07567454292571151829135df0`](https://github.com/openai/codex/tree/3abf31016e5dce07567454292571151829135df0).
+The earlier inspected `839e4aa62184a81d2b38ae866a64c4966a51b9b8` is distinct.
+The required stock protocol and lifecycle evidence lives in that release's
+`app-server-protocol/src/protocol/v2/mcp.rs`,
+`app-server/src/request_processors/mcp_processor.rs`,
+`core/src/mcp_tool_call.rs`, and `tui/src/app/session_lifecycle.rs`.
+The Responses function call's optional namespace is defined in
+`protocol/src/models.rs`. Only actual execution through the maintained
+actual-main gate establishes native integration; inert script checks and
+protocol stand-ins do not.
