@@ -4,10 +4,12 @@
 #include "codex_chat_native.h"
 #include "codex_preparation.h"
 
+#include <logonomic_cli_addon/launch_preparation.h>
 #include <logonomic_cli_addon/package_source.h>
 #include <logonomic_cli_addon/session_chat.h>
 #include <logonomic_cli_addon/session_contracts.h>
 
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <map>
@@ -249,7 +252,7 @@ int main(int argc, char** argv)
     QProcess relay;
     try {
         require(argc == 3 && root.isValid(), "expected actual package directory and fixture native CLI");
-        const auto package = addon::path_from_utf8(argv[1]);
+        const auto package = std::filesystem::absolute(addon::path_from_utf8(argv[1]));
         const auto helper = package / addon::path_from_utf8(codex::chat_relay_relative_path());
         require(std::filesystem::is_regular_file(helper), "declared native relay is absent from the actual package");
         require(std::filesystem::is_directory(package / "helpers"), "native hook helper directory is absent");
@@ -273,14 +276,28 @@ int main(int argc, char** argv)
         launch.launch_environment->effective_environment.set("CODEX_HOME", Json(root.path().toStdString()));
         launch.account_context = addon::Account_context{2, codex::profile_account_key(root.path().toStdString()), root.path().toStdString()};
         launch.session_chat.emplace();
+        for (const auto& package_root : {QByteArray{}, QByteArray("relative-package")}) {
+            qputenv("LOGONOMIC_ADDON_PACKAGE_ROOT", package_root);
+            Context unavailable;
+            unavailable.input = {"prepare", {"launch-preparation", 3}, "prepare",
+                addon::encode_prepare_request(launch, 3)};
+            codex::handle_preparation(unavailable);
+            require(!unavailable.succeeded && unavailable.output == Json("native_chat_package_unavailable"),
+                "native chat launch requires the adapter's absolute custody root");
+        }
+        qputenv("LOGONOMIC_ADDON_PACKAGE_ROOT", QByteArray::fromStdString(addon::path_to_utf8(package)));
         Context preparation;
         preparation.input = {"prepare", {"launch-preparation", 3}, "prepare", addon::encode_prepare_request(launch, 3)};
         codex::handle_preparation(preparation);
         const auto patch = addon::decode_launch_patch(preparation.output, nullptr, 3);
         require(preparation.succeeded && patch && patch->session_chat && patch->session_chat->available && patch->argv,
             "production chat-only launch preparation failed");
-        require(patch->argv->front() == "{{asset:" + codex::chat_relay_relative_path() + "}}",
-            "interactive preparation does not use the installed helper path");
+        addon::Contract_failure failure;
+        if (!addon::validate_launch_patch(*patch, {}, {}, &failure)) {
+            throw std::runtime_error("prepared relay launch violates the SDK contract: " + failure.detail);
+        }
+        require(patch->argv->front() == addon::path_to_utf8(helper),
+            "interactive preparation does not use the exact custodied helper executable");
         addon::Resume_prepare_request resume;
         resume.context.launcher = launch.launcher;
         resume.context.launcher_argv = launch.launcher_argv;
@@ -308,7 +325,7 @@ int main(int argc, char** argv)
         for (std::size_t index = 1; index < patch->argv->size(); ++index) arguments.push_back(QString::fromStdString((*patch->argv)[index]));
         relay.setProcessEnvironment(native_environment);
         relay.setWorkingDirectory(root.path());
-        relay.start(QString::fromStdString(addon::path_to_utf8(helper)), arguments);
+        relay.start(QString::fromStdString(patch->argv->front()), arguments);
         require(relay.waitForStarted(5000), "packaged relay did not start");
         terminal_line(relay, QByteArray("ready:") + k_first);
 

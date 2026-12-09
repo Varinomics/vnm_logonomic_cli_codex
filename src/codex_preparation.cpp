@@ -16,6 +16,8 @@
 #include <logonomic_cli_addon/package_source.h>
 #include <logonomic_cli_addon/session_contracts.h>
 
+#include <QProcessEnvironment>
+
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -280,7 +282,16 @@ void prepare_interactive(addon::Invocation_context& context)
         patch.unset.emplace_back(k_model_source_environment);
     }
     patch.argv            = launch->argv;
-    if (native_chat) patch.argv->insert(patch.argv->begin(), "{{asset:" + chat_relay_relative_path() + "}}");
+    if (native_chat) {
+        const auto package_root = addon::path_from_utf8(
+            QProcessEnvironment::systemEnvironment().value("LOGONOMIC_ADDON_PACKAGE_ROOT").toStdString());
+        if (!package_root.is_absolute()) {
+            context.fail(addon::Result_status::UNAVAILABLE, "native_chat_package_unavailable");
+            return;
+        }
+        patch.argv->insert(patch.argv->begin(),
+            addon::path_to_utf8(package_root / addon::path_from_utf8(chat_relay_relative_path())));
+    }
     patch.profile_storage = request->profile_storage;
     patch.account_context = request->account_context;
     patch.session_wake    = std::move(wake);
