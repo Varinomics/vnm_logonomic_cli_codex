@@ -11,6 +11,7 @@
 #include <QNetworkRequest>
 #include <QThread>
 #include <QTimer>
+#include <QUrl>
 #include <QWebSocket>
 
 #include <iostream>
@@ -216,6 +217,14 @@ int terminal(int argc, char** argv, const QStringList& arguments)
     const auto remote = arguments.indexOf("--remote");
     const auto token = arguments.indexOf("--remote-auth-token-env");
     if (remote < 0 || token < 0) return 3;
+    const QUrl endpoint(arguments.value(remote + 1));
+    // Stock resolve_remote_addr accepts a WebSocket origin, not a routed path.
+    if (endpoint.scheme() != "ws" || endpoint.host() != "127.0.0.1" || endpoint.port() <= 0 ||
+        (!endpoint.path().isEmpty() && endpoint.path() != "/") || endpoint.hasQuery() || endpoint.hasFragment())
+    {
+        std::cerr << "native terminal requires a loopback WebSocket origin\n";
+        return 3;
+    }
     QString current;
     auto send = [&](const QJsonObject& value) {
         socket.sendTextMessage(QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact)));
@@ -254,7 +263,7 @@ int terminal(int argc, char** argv, const QStringList& arguments)
         }
     });
     QObject::connect(&socket, &QWebSocket::disconnected, &application, &QCoreApplication::quit);
-    QNetworkRequest request(QUrl(arguments.value(remote + 1)));
+    QNetworkRequest request(endpoint);
     request.setRawHeader("Authorization", "Bearer " + qgetenv(arguments.value(token + 1).toUtf8().constData()));
     socket.open(request);
     auto input = std::unique_ptr<QThread>(QThread::create([&] {

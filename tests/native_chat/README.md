@@ -12,7 +12,7 @@ The two scenarios have separate results:
 | Scenario | Native peer assertions |
 | --- | --- |
 | `lifecycle_no_turn` | Zero Responses POSTs and no elicitation or app action. The host separately proves header toggling, explicit live selection, retained A across terminal `/new`, and shutdown. |
-| `typed_local_services` | One native tool turn uses two loopback Responses POSTs. The MCP peer receives integer `7` and boolean `true` from the form, then integer `8` and boolean `true` from the app with the original native thread ID. The app resource is read intact; no retired-frame action reaches the peer. |
+| `typed_local_services` | A preliminary plain assistant turn uses one loopback Responses POST before terminal `/new`; the host waits for native completion and the rendered marker on A. While rich chat remains hidden, the terminal submits a distinct prompt on B, producing a second POST whose native `thread-id` differs from A. The native tool turn on retained A uses two more POSTs. The MCP peer receives integer `7` and boolean `true` from the form, then integer `8` and boolean `true` from the app with the original native thread ID. The app resource is read intact; no retired-frame action reaches the peer. |
 
 The host's real Qt input and current-document observations provide the UI
 oracle. Peer receipts provide the independent native oracle. A fixture process
@@ -82,6 +82,8 @@ The ready record also contains:
 | `stock_executable` | The admitted executable, normally named `codex` by intake. |
 | `launcher_environment` | `CODEX_HOME`, a `PATH` prefixed by the admitted executable and Python directories, and loopback proxy exclusions. The host still owns its normal effective environment and launcher. |
 | `stock_receipt` | Exact version output, source commit, asset ID, executable digest, and help-output digests. |
+| `expected.establish_prompt`, `expected.established_marker` | `LOGONOMIC_NATIVE_CHAT_ESTABLISH_<fixture_id>` and `LOGONOMIC_NATIVE_CHAT_ESTABLISHED_<fixture_id>`. Submit the preliminary prompt through the actual rich composer on selected A, then independently observe the native completed turn and rendered marker before hiding chat. |
+| `expected.switch_prompt`, `expected.switch_marker` | `LOGONOMIC_NATIVE_CHAT_SWITCH_<fixture_id>` and `LOGONOMIC_NATIVE_CHAT_SWITCHED_<fixture_id>`. After terminal `/new`, submit the switch prompt through the original terminal while rich chat remains hidden. Await `terminal_switched` before reopening A. |
 | `expected.prompt` | `LOGONOMIC_NATIVE_CHAT_<fixture_id>`; enter it through the actual rich composer. |
 | `expected.server_name` | `logonomic_native_fixture`. |
 | `expected.form_title` | `Native typed answer`; field titles are `Count` and `Confirmed`. |
@@ -95,13 +97,15 @@ Native events have strictly increasing `sequence`, an `event` name, and `data`:
 | Event | Data and interpretation |
 | --- | --- |
 | `mcp_initialized` | `protocol_version`, native `elicitation` capability, and child `pid`. Multiple native thread environments may initialize separate children. |
-| `responses_request` | `count`, request `sha256`. Counts every inference POST, including an unexpected request that fails the scenario. |
+| `responses_request` | `count`, bounded native `thread_id` header, request `sha256`. Counts every inference POST with a valid native thread header, including an unexpected request that fails the scenario. The request counter also counts a POST rejected for a missing or invalid thread header. |
 | `native_tool_selected` | Actual advertised `name` and optional `namespace`; the script does not fabricate a tool call name. |
 | `show_tool_call` | Native `name` and `arguments`. The MCP server then issues ordinary `elicitation/create`. |
 | `elicitation_response` | Native `action`, untouched JSON `content`, and global event `count`. Integer/boolean types are checked exactly. |
 | `resource_read` | Native `uri`, byte count, and SHA-256 of the returned HTML. |
 | `widget_call` | Untouched `arguments`, native `_meta.threadId` as `thread_id`, and global event `count`. |
 | `widget_late_attempt` | Same fields as `widget_call`, only when a schema-valid `late:true` call actually reaches MCP. Any occurrence fails the scenario. This is not the browser's teardown witness. |
+| `responses_established` | `established_marker`, `model_posts:1`; emitted after the preliminary SSE write. It proves the local response was written, not that stock Codex completed the turn or rendered it. The host must observe those separately before terminal `/new`. |
+| `terminal_switched` | `original_thread_id`, `destination_thread_id`, `prompt`; emitted after POST 2 validates the exact latest user message and native `thread-id` for a distinct B. Stock TUI adopts the new thread only after awaiting the navigation detach, so this witnesses a terminal turn after that handoff. It does not claim that A was unloaded or that an upstream unsubscribe occurred. |
 | `responses_final` | `final_marker`, `model_posts`; emitted after the final SSE write. Actual frontend rendering remains a separate host assertion. |
 | `mcp_failure` | Bounded `reason`; sticky scenario failure. |
 
@@ -112,7 +116,12 @@ After the host's UI and native oracles pass, send:
 ```
 
 The typed scenario requires the original native thread ID from the actual
-selection. Once provided, it cannot change. The zero-turn scenario omits it.
+selection, exactly four Responses POSTs, one preliminary response receipt,
+one terminal-switch receipt, and one final response receipt. The observed
+native header on POSTs 1, 3, and 4 must be A; POST 2 must identify a distinct B.
+The host-provided selected thread must match the observed A. Once provided,
+the expected thread ID cannot change.
+The zero-turn scenario omits it.
 The result echoes `id` and `command`, with `type:"result"`, `ok`, `errors`,
 `counters`, and `receipts_sha256`. Counters are `responses_requests`,
 `catalog_reads`, `elicitation_responses`, `widget_calls`,
@@ -176,6 +185,10 @@ The required stock protocol and lifecycle evidence lives in that release's
 `app-server/src/request_processors/mcp_processor.rs`,
 `core/src/mcp_tool_call.rs`, and `tui/src/app/session_lifecycle.rs`.
 The Responses function call's optional namespace is defined in
-`protocol/src/models.rs`. Only actual execution through the maintained
+`protocol/src/models.rs`, alongside the message and input-text shapes used to
+validate the latest user prompt. Native HTTP thread identity comes from
+`codex-api/src/requests/headers.rs` and `core/src/client.rs`; the terminal
+handoff ordering comes from `tui/src/app/session_lifecycle.rs`.
+Only actual execution through the maintained
 actual-main gate establishes native integration; inert script checks and
 protocol stand-ins do not.

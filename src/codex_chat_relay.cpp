@@ -145,7 +145,7 @@ public:
         auto terminal_arguments = arguments;
         const auto address = QStringLiteral("ws://127.0.0.1:%1").arg(m_server.serverPort());
         terminal_arguments.insert(prefix, "--remote");
-        terminal_arguments.insert(prefix + 1, address + "/terminal");
+        terminal_arguments.insert(prefix + 1, address);
         terminal_arguments.insert(prefix + 2, "--remote-auth-token-env");
         terminal_arguments.insert(prefix + 3, codex::k_chat_token_environment);
         auto environment = QProcessEnvironment::systemEnvironment();
@@ -230,14 +230,14 @@ private:
             const auto path = request.url().path();
             if (m_stopping || request.rawHeader("Authorization") != "Bearer " + m_token ||
                 !request.rawHeader("Origin").isEmpty() ||
-                (path != "/terminal" && path != "/chat") ||
-                (path == "/terminal" && m_terminal_peer) || m_peers.size() >= 16)
+                (path != "/" && path != "/chat") ||
+                (path == "/" && m_terminal_peer) || m_peers.size() >= 16)
             {
                 peer->close(QWebSocketProtocol::CloseCodePolicyViolated);
                 peer->deleteLater();
                 continue;
             }
-            const bool terminal = path == "/terminal";
+            const bool terminal = path == "/";
             if (terminal) m_terminal_peer = peer;
             m_peers.insert(peer);
             connect(peer, &QWebSocket::textMessageReceived, this,

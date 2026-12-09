@@ -150,7 +150,12 @@ class State:
         self.model_posts = 0
         self.catalog_reads = 0
         self.expected_thread_id = None
+        self.original_thread_id = None
         self.asserted = False
+        self.establish_prompt = "LOGONOMIC_NATIVE_CHAT_ESTABLISH_" + fixture_id
+        self.established_marker = "LOGONOMIC_NATIVE_CHAT_ESTABLISHED_" + fixture_id
+        self.switch_prompt = "LOGONOMIC_NATIVE_CHAT_SWITCH_" + fixture_id
+        self.switch_marker = "LOGONOMIC_NATIVE_CHAT_SWITCHED_" + fixture_id
         self.prompt = "LOGONOMIC_NATIVE_CHAT_" + fixture_id
         self.final_marker = "LOGONOMIC_NATIVE_CHAT_COMPLETE_" + fixture_id
         self.resource_uri = "ui://logonomic-fixture/" + fixture_id + "/app.html"
@@ -187,13 +192,17 @@ class State:
             actions = self.records("widget_call")
             late = self.records("widget_late_attempt")
             resources = self.records("resource_read")
+            established = self.records("responses_established")
+            switched = self.records("terminal_switched")
             final = self.records("responses_final")
             if self.scenario == "lifecycle_no_turn":
                 if self.model_posts != 0 or forms or actions or late:
                     errors.append("zero-turn lifecycle caused inference or a native action")
             else:
-                if self.model_posts != 2 or len(final) != 1:
-                    errors.append("the single native tool turn did not finish its two local Responses requests")
+                if self.model_posts != 4 or len(established) != 1 or len(switched) != 1 or len(final) != 1:
+                    errors.append("the established, switched, and native tool turns did not finish their four local Responses requests")
+                if not self.expected_thread_id or self.expected_thread_id != self.original_thread_id:
+                    errors.append("the observed original native thread does not match the selected conversation")
                 if len(forms) != 1 or forms[0].get("action") != "accept" or not typed_equal(forms[0].get("content"), FORM_VALUE):
                     errors.append("native elicitation did not receive the exact typed answer once")
                 if len(actions) != 1 or not typed_equal(actions[0].get("arguments"), ACTION_VALUE):
@@ -235,16 +244,43 @@ def advertised_show_tool(tools):
     return candidates[0]
 
 
-def responses_events(state, request):
+def current_user_prompt(request):
+    entries = request.get("input")
+    require(isinstance(entries, list), "native Responses input is not an array")
+    for entry in reversed(entries):
+        if not isinstance(entry, dict) or entry.get("type") != "message" or entry.get("role") != "user":
+            continue
+        content = entry.get("content")
+        require(isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) and
+                content[0].get("type") == "input_text" and isinstance(content[0].get("text"), str),
+                "the current fixture prompt is not a single native text input")
+        return content[0]["text"]
+    raise ValueError("native Responses input has no current user prompt")
+
+
+def responses_events(state, request, thread_id):
     with state.lock:
         state.model_posts += 1
         step = state.model_posts
-        state.record("responses_request", {"count": step, "sha256": hashlib.sha256(encoded(request)).hexdigest()})
+        require(isinstance(thread_id, str) and 0 < len(thread_id) <= 256, "native thread-id header is invalid")
+        state.record("responses_request", {"count": step, "thread_id": thread_id,
+                                           "sha256": hashlib.sha256(encoded(request)).hexdigest()})
         require(state.scenario == "typed_local_services", "zero-turn scenario attempted inference")
-        require(step <= 2, "unexpected additional inference request")
+        require(step <= 4, "unexpected additional inference request")
         require(request.get("stream") is True, "native Responses request is not streaming")
         if step == 1:
-            require(state.prompt in encoded(request.get("input", [])).decode("utf-8"), "actual composer prompt is missing")
+            require(current_user_prompt(request) == state.establish_prompt, "preliminary composer prompt is missing")
+            state.original_thread_id = thread_id
+        elif step == 2:
+            require(current_user_prompt(request) == state.switch_prompt, "terminal switch prompt is missing")
+            require(state.original_thread_id is not None and thread_id != state.original_thread_id,
+                    "terminal switch did not submit to a distinct native thread")
+            state.record("terminal_switched", {"original_thread_id": state.original_thread_id,
+                                               "destination_thread_id": thread_id, "prompt": state.switch_prompt})
+        else:
+            require(thread_id == state.original_thread_id, "rich native turn left the original conversation")
+        if step == 3:
+            require(current_user_prompt(request) == state.prompt, "actual composer prompt is missing")
             name, namespace = advertised_show_tool(request.get("tools", []))
             state.record("native_tool_selected", {"name": name, "namespace": namespace})
             item = {"type": "function_call", "id": "fc_" + state.fixture_id,
@@ -253,25 +289,29 @@ def responses_events(state, request):
             if namespace is not None:
                 item["namespace"] = namespace
         else:
-            forms = state.records("elicitation_response")
-            require(len(forms) == 1 and forms[0].get("action") == "accept" and
-                    typed_equal(forms[0].get("content"), FORM_VALUE), "native model resumed without the typed form receipt")
-            receipts = [entry for entry in request.get("input", []) if isinstance(entry, dict) and
-                        entry.get("type") == "function_call_output" and entry.get("call_id") == "call_" + state.fixture_id]
-            require(len(receipts) == 1 and state.fixture_id in encoded(receipts[0]).decode("utf-8"),
-                    "native model did not receive its original MCP tool result")
-            final_text = ("## Native round trip\n\n**" + state.final_marker + "**\n\n"
-                          "```json\n{\"count\":7,\"confirmed\":true}\n```\n\n"
-                          "```mermaid\nflowchart TD\n  A[Typed form] --> B[Native MCP]\n"
-                          "  B --> C[App action]\n```\n")
-            item = {"type": "message", "id": "msg_" + state.fixture_id,
+            if step in (1, 2):
+                final_text = state.established_marker if step == 1 else state.switch_marker
+            else:
+                forms = state.records("elicitation_response")
+                require(len(forms) == 1 and forms[0].get("action") == "accept" and
+                        typed_equal(forms[0].get("content"), FORM_VALUE), "native model resumed without the typed form receipt")
+                receipts = [entry for entry in request.get("input", []) if isinstance(entry, dict) and
+                            entry.get("type") == "function_call_output" and entry.get("call_id") == "call_" + state.fixture_id]
+                require(len(receipts) == 1 and state.fixture_id in encoded(receipts[0]).decode("utf-8"),
+                        "native model did not receive its original MCP tool result")
+                final_text = ("## Native round trip\n\n**" + state.final_marker + "**\n\n"
+                              "```json\n{\"count\":7,\"confirmed\":true}\n```\n\n"
+                              "```mermaid\nflowchart TD\n  A[Typed form] --> B[Native MCP]\n"
+                              "  B --> C[App action]\n```\n")
+            message_id = {1: "msg_establish_", 2: "msg_switch_", 4: "msg_"}[step] + state.fixture_id
+            item = {"type": "message", "id": message_id,
                     "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "text": final_text, "annotations": []}]}
         identifier = "resp_" + state.fixture_id + "_" + str(step)
         response = {"id": identifier, "object": "response", "status": "completed", "output": [item],
                     "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
         events = [{"type": "response.created", "response": {"id": identifier, "status": "in_progress", "output": []}}]
-        if step == 2:
+        if item["type"] == "message":
             pending = {**item, "status": "in_progress", "content": []}
             events.extend([
                 {"type": "response.output_item.added", "output_index": 0, "item": pending},
@@ -347,9 +387,11 @@ class Local_services(BaseHTTPRequestHandler):
                         state.fail(data.get("reason", "native MCP fixture failed"))
                 self.reply(200, encoded({"ok": True}))
             else:
-                step, events = responses_events(state, request)
+                step, events = responses_events(state, request, self.headers.get("thread-id"))
                 self.reply(200, events, "text/event-stream")
-                if step == 2:
+                if step == 1:
+                    state.record("responses_established", {"established_marker": state.established_marker, "model_posts": step})
+                elif step == 4:
                     state.record("responses_final", {"final_marker": state.final_marker, "model_posts": step})
         except Exception as error:
             state.fail(error)
@@ -410,7 +452,9 @@ def serve(options):
                        "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}
         output(state.envelope("ready", profile_path=str(profile), working_directory=str(workspace),
                stock_executable=str(options.stock_executable), launcher_environment=environment, stock_receipt=receipt,
-               expected={"prompt": state.prompt, "server_name": SERVER_NAME, "form_title": FORM_TITLE,
+               expected={"establish_prompt": state.establish_prompt, "established_marker": state.established_marker,
+                         "switch_prompt": state.switch_prompt, "switch_marker": state.switch_marker,
+                         "prompt": state.prompt, "server_name": SERVER_NAME, "form_title": FORM_TITLE,
                          "final_marker": state.final_marker, "action_tool": ACTION_TOOL, "form_value": FORM_VALUE,
                          "action_value": ACTION_VALUE, "resource_uri": state.resource_uri,
                          "resource_bytes": len(state.resource_bytes),

@@ -27,8 +27,9 @@ is sent when the final holder leaves. Selection and holder acquisition occur
 atomically in the relay's event loop. Chat cannot call `thread/resume`, so a
 saved conversation cannot be silently cold-loaded after a list/open race.
 Native archive, deletion, closure, account changes and runtime shutdown revoke
-affected rich authority. Closing the terminal stops the owned runtime; hiding
-or closing rich chat alone releases only that view.
+affected rich authority. Closing the terminal stops the owned runtime. A
+selected rich subscription stays bound independently of presentation visibility;
+its native holder is released when that subscription closes.
 
 Private loopback WebSocket connections use a per-launch bearer token and reject
 browser Origin requests. The adapter discovers the endpoint from a user-only
@@ -149,13 +150,13 @@ the corresponding retirement. The fixture records callback consumption in its
 own native stand-in; that observation is not exposed as an invented native ACK.
 It replaces the old rollout-file/SQLite chat fixture.
 
-This fixture is not a stock interactive-runtime qualification. The smallest
-remaining actual-native check runs the same packaged launch with the inspected
-stock Codex version: establish an authenticated remote TUI, explicitly select
-its live thread, navigate `/new`, verify retained selection, then close rich
-chat and the terminal. It needs no model turn or broad live-provider campaign.
-Actual model-generated content and externally connected Apps remain separate
-integration evidence.
+Stock interactive-runtime qualification uses Logonomic's actual launcher,
+original terminal PTY and sandboxed browser with the packaged provider. Its
+separate no-turn and established-conversation scenarios verify that the selected
+rich conversation survives terminal navigation while hidden. Deterministic
+loopback Responses and native MCP peers supply the turns, typed form and app
+action described in [the native fixture contract](../tests/native_chat/README.md).
+Externally connected Apps remain separate integration evidence.
 
 Native mapping references are the installed `codex app-server generate-ts
 --experimental` schema and the corresponding upstream
