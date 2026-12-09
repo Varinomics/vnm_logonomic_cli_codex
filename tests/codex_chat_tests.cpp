@@ -298,7 +298,8 @@ int main(int argc, char** argv)
         const auto resumed = addon::decode_resume_prepare_result(resume_preparation.output, nullptr, 2);
         require(resume_preparation.succeeded && resumed && resumed->patch.session_chat &&
             resumed->patch.session_chat->available && resumed->process.executable == codex::chat_relay_relative_path() &&
-            resumed->process.argv.back() == k_first && std::filesystem::is_regular_file(package / resumed->process.executable),
+            resumed->process.argv.back() == k_first &&
+            std::filesystem::is_regular_file(package / addon::path_from_utf8(resumed->process.executable.path)),
             "resume preparation does not retain its exact identity and installed native helper");
         auto native_environment = QProcessEnvironment::systemEnvironment();
         native_environment.remove("CODEX_FIXTURE_RICH_SCENARIO");
