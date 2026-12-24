@@ -307,7 +307,6 @@ private:
                 int index = 0;
                 for (const auto& text : native.value(field).toArray()) {
                     auto record = make(QString::fromLatin1(field) + QString::number(index++), Kind::REASONING);
-                    record.label = field;
                     record.text = text.toString().toStdString();
                     records.push_back(std::move(record));
                 }
