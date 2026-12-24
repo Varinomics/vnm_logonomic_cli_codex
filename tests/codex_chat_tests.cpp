@@ -111,6 +111,7 @@ struct View
     std::map<std::string, addon::Session_chat_pending_request> requests;
     std::string input_reason;
     std::optional<addon::Session_chat_history_coverage> history_coverage;
+    std::optional<bool> working;
 
     void observe(codex::Chat_provider& provider)
     {
@@ -120,6 +121,7 @@ struct View
         cursor = batch->cursor;
         input_reason = batch->input_reason;
         history_coverage = batch->history_coverage;
+        working = batch->working;
         using Kind = addon::Session_chat_change_kind;
         for (const auto& change : batch->changes) {
             if (change.kind == Kind::RESET) { records.clear(); requests.clear(); continue; }
@@ -188,6 +190,7 @@ void verify_response_lifetime(const QString& executable, const QStringList& argu
             addon::Session_chat_disposition::ACCEPTED, "native turn acknowledgement was lost");
         const std::size_t count = scenario == "withdraw" || scenario == "runtime" ? 1 : 2;
         while (view.requests.size() != count) view.observe(provider);
+        require(!view.working, "a host that did not ask for the activity was told of it");
         const auto pending = std::find_if(view.requests.begin(), view.requests.end(), [](const auto& entry) {
             return entry.second.message_id == "command-approval-rich";
         });
@@ -525,10 +528,11 @@ int main(int argc, char** argv)
             "candidate list did not reflect the live native runtime");
         View view{std::string(32, 'a'), {}, {}, {}, {}, {}};
         const auto opened = addon::decode_session_chat_open_result(invoke(provider, "open",
-            addon::encode_session_chat_open_request({target, view.stream, k_first})), nullptr);
+            addon::encode_session_chat_open_request({target, view.stream, k_first, true})), nullptr);
         require(opened && opened->available && opened->conversation_id == k_first && opened->input_available,
             "explicit live conversation did not open");
         while (!view.widget()) view.observe(provider);
+        require(view.working == false, "Codex is said to work without a turn");
         require(view.records.front().text == "**Native question**" && view.records[1].text == "Native answer",
             "snapshot lost native order or Markdown");
         require(view.history_coverage == addon::Session_chat_history_coverage::COMPLETE,
@@ -560,6 +564,13 @@ int main(int argc, char** argv)
         require(mutation(provider, "submit", addon::encode_session_chat_submit_request(submit)).disposition ==
             addon::Session_chat_disposition::ACCEPTED, "native turn did not accept rich input");
         while (view.requests.size() != 2) view.observe(provider);
+        require(view.working == true && view.input_reason.empty(),
+            "a running turn is not reported, or keeps the person from writing");
+        View later{std::string(32, '6'), {}, {}, {}, {}, {}, {}};
+        invoke(provider, "open", addon::encode_session_chat_open_request({target, later.stream, k_first, true}));
+        later.observe(provider);
+        require(later.working == true, "a view that opens during a turn does not learn of it");
+        invoke(provider, "close", addon::encode_session_chat_close_request({later.stream}));
         require(std::any_of(view.records.begin(), view.records.end(), [](const auto& record) {
             return record.message_id == "message-stream" && record.text.find("```mermaid\nflowchart TD\nA --> B") != std::string::npos &&
                 record.state == addon::Session_chat_record_state::COMPLETED;
@@ -588,6 +599,7 @@ int main(int argc, char** argv)
         submit.operation_id = std::string(32, '7'); submit.inputs.front().text = "At the last moment";
         require(mutation(provider, "submit", addon::encode_session_chat_submit_request(submit)).disposition ==
             addon::Session_chat_disposition::ACCEPTED, "a message was refused because its turn had just ended");
+        while (view.working == true) view.observe(provider);
         submit.operation_id = std::string(32, '8'); submit.inputs.front().text = "Reject";
         const auto refused_input = addon::encode_session_chat_submit_request(submit);
         require(mutation(provider, "submit", refused_input).disposition == addon::Session_chat_disposition::REJECTED &&

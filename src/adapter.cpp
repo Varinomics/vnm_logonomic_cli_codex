@@ -181,6 +181,7 @@ int main(int argc, char** argv)
         {addon::k_session_wake_capability_id, addon::k_session_wake_version},
         {addon::k_session_chat_capability_id, addon::k_session_chat_version},
         {addon::k_session_chat_note_capability_id, addon::k_session_chat_note_version},
+        {addon::k_session_chat_activity_capability_id, addon::k_session_chat_activity_version},
         {addon::k_model_context_delivery_capability_id, addon::k_model_context_delivery_version},
         {"interactive-resume", 2}, {"interactive-resume", 3}, {"interactive-resume", 4},
         {"lifecycle-events", 2}, {"helper-ingress", 2},

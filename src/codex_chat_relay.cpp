@@ -67,6 +67,7 @@ struct thread_entry_t
     bool available = true;
     bool history_complete = true;
     bool seeding = false;
+    bool working = false;   // a turn is running
     qsizetype bytes = 0;
 };
 
@@ -568,7 +569,7 @@ private:
             if (request.thread_id == thread_id && !request.claimed) pending.push_back(request.request);
         }
         return {{"thread", thread.metadata}, {"items", items}, {"pending", pending},
-            {"historyComplete", thread.history_complete}};
+            {"historyComplete", thread.history_complete}, {"working", thread.working}};
     }
 
     void publish(const QString& thread_id, const QString& method, const QJsonObject& value)
@@ -618,6 +619,7 @@ private:
         thread.items.clear();
         thread.order.clear();
         thread.bytes = 0;
+        thread.working = false;
         const auto turns = metadata.value("turns").toArray();
         const auto page = response.value("initialTurnsPage").toObject();
         const auto history = page.isEmpty() ? turns : page.value("data").toArray();
@@ -632,6 +634,7 @@ private:
         for (const auto& turn : ordered) {
             const auto turn_id = turn.value("id").toString();
             const auto status = turn.value("status").toString();
+            thread.working = status == "inProgress";
             for (const auto& value : turn.value("items").toArray()) {
                 const auto entry = value.toObject();
                 const bool completed = (entry.contains("completedAtMs") && !entry.value("completedAtMs").isNull()) ||
@@ -682,7 +685,8 @@ private:
         if (thread == m_threads.end() || !thread->available) return;
         if (method == "turn/started" || method == "turn/completed") {
             const auto turn = parameters.value("turn").toObject();
-            publish(thread_id, "turn", {{"turn", turn}});
+            thread->working = method == "turn/started";
+            publish(thread_id, "turn", {{"turn", turn}, {"working", thread->working}});
             if (method == "turn/completed") {
                 const auto turn_id = turn.value("id").toString();
                 const auto status = turn.value("status").toString();

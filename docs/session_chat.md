@@ -62,6 +62,11 @@ paths. Generic file input is unavailable because the inspected native
 `UserInput` union has no arbitrary-file variant. The provider does not replace
 or inject the TUI editor draft.
 
+Since Codex takes input during a turn, `input_available` does not tell whether
+it works. `session-chat-activity@1` does: `working` follows `turn/started` and
+`turn/completed`, and in a thread that was loaded with a running turn the status
+of its last turn.
+
 A note of `session-chat-note@1` goes with the turn as `additionalContext` of
 the kind `application`. Codex gives it to the model as a message of the
 developer and makes no item of it, so no view shows it. Codex leaves out a

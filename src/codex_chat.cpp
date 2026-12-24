@@ -173,6 +173,7 @@ public:
     addon::Session_chat_target target;
     std::string target_key;
     std::string conversation_id;
+    bool reports_activity = false;
     std::shared_ptr<addon::Session_chat_channel> channel;
     std::unique_ptr<Chat_connection> connection;
     std::atomic_bool opened = false;
@@ -554,6 +555,11 @@ private:
         if (!channel->replace_requests(std::move(requests))) fail("native_requests_invalid");
     }
 
+    void set_working(const QJsonObject& value)
+    {
+        if (reports_activity) channel->set_working(value.value("working").toBool());
+    }
+
     void reset(const QJsonObject& snapshot)
     {
         ++m_generation;
@@ -565,6 +571,7 @@ private:
         m_available = true;
         channel->set_features(native_features());
         channel->set_input_available(true);
+        set_working(snapshot);
         const bool complete = snapshot.value("historyComplete").toBool();
         channel->set_history_state(complete, complete ? addon::Session_chat_history_coverage::COMPLETE :
             addon::Session_chat_history_coverage::RETAINED_WINDOW);
@@ -620,6 +627,7 @@ private:
         if (method == "item") { upsert(value); publish(); }
         else
         if (method == "turn") {
+            set_working(value);
             const auto turn       = value.value("turn").toObject();
             const auto turn_error = turn.value("error").toObject();
             if (m_confined && key_refused(turn_error)) {
@@ -1060,6 +1068,7 @@ void Chat_provider::handle(addon::Invocation_context& context)
             stream->target = request->target;
             stream->target_key = key;
             stream->conversation_id = request->conversation_id;
+            stream->reports_activity = request->activity;
             stream->start(request->subscription_id);
             m_impl->streams.emplace(request->subscription_id, stream);
         }
