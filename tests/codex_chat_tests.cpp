@@ -377,66 +377,132 @@ void verify_confined_preparation(const std::string& program, const std::filesyst
     require(refusal(changed) == addon::reason::k_sign_in_required, "without a profile nobody has signed in");
 }
 
+// A confined Codex and its conversation, if there is one.
+class Confined_codex
+{
+public:
+    QProcess             relay;
+    codex::Chat_provider provider;
+    // Why there is no conversation.
+    std::string          refusal;
+
+    Confined_codex(const std::string& program, const std::filesystem::path& root, const char* what_is_different)
+    {
+        const auto request = confined_request(program, root, what_is_different);
+        const auto patch   = confined_patch(request);
+        require(patch.tool_confinement->enforced, "the confined launch was not prepared");
+        QProcessEnvironment environment;
+        for (const auto& [name, value] : request.launch_environment->effective_environment.as_object()) {
+            environment.insert(QString::fromStdString(name), QString::fromStdString(value.as_string()));
+        }
+        for (const auto& [name, value] : patch.set) {
+            environment.insert(QString::fromStdString(name), QString::fromStdString(value));
+        }
+        QStringList arguments;
+        for (const auto& argument : *patch.argv) arguments.push_back(QString::fromStdString(argument));
+        relay.setProcessEnvironment(environment);
+        relay.setWorkingDirectory(QString::fromStdString(request.working_directory));
+        m_target.provider_session_id          = "chat";
+        m_target.working_directory            = request.working_directory;
+        m_target.launcher_argv                = *patch.argv;
+        m_target.launch_environment           = *request.launch_environment;
+        m_target.correlation.transition_nonce = std::string(32, 'b');
+        m_target.binding                      = patch.session_chat->binding;
+        relay.start(arguments.front(), arguments.mid(1));
+        require(relay.waitForStarted(5000), "the confined relay did not start");
+    }
+
+    ~Confined_codex()
+    {
+        relay.kill();
+        relay.waitForFinished(2000);
+    }
+
+    bool begins()
+    {
+        addon::Session_chat_list_result list;
+        QElapsedTimer timer;
+        timer.start();
+        while (list.candidates.empty() && refusal.empty()) {
+            if (timer.elapsed() >= 8000) throw std::runtime_error("the confined conversation did not begin");
+            list = addon::decode_session_chat_list_result(invoke(provider, "list",
+                addon::encode_session_chat_list_request({m_target, {}, 32})), nullptr).value();
+            if (list.reason == addon::reason::k_sign_in_required) refusal = list.reason;
+        }
+        if (refusal.empty()) m_conversation = list.candidates.front().id;
+        return refusal.empty();
+    }
+
+    View open(char stream)
+    {
+        View view{.stream = std::string(32, stream)};
+        const auto opened = addon::decode_session_chat_open_result(invoke(provider, "open",
+            addon::encode_session_chat_open_request({m_target, view.stream, m_conversation})), nullptr);
+        require(opened && opened->available, "the confined conversation did not open");
+        return view;
+    }
+
+    void submit(const View& view, const std::string& message)
+    {
+        const addon::Session_chat_submit_request submit{view.stream, std::string(32, '1'),
+            {{addon::Session_chat_input_kind::TEXT, message, {}, {}}}, {}};
+        require(mutation(provider, "submit", addon::encode_session_chat_submit_request(submit)).disposition ==
+            addon::Session_chat_disposition::ACCEPTED, "the confined conversation took no message");
+    }
+
+private:
+    addon::Session_chat_target m_target;
+    std::string                m_conversation;
+};
+
+bool shows(const View& view, const char* role, const std::string& text)
+{
+    return std::ranges::any_of(view.records,
+        [&](const auto& record) { return record.role == role && record.text == text; });
+}
+
 // One conversation, in which the message makes the model do something. Returns
 // why it takes no more input; then there is no answer of the model.
 std::string confined_conversation(const std::string& program, const std::filesystem::path& root,
     const char* what_is_different, const std::string& message, const std::string& expected_answer)
 {
-    const auto request = confined_request(program, root, what_is_different);
-    const auto patch   = confined_patch(request);
-    require(patch.tool_confinement->enforced, "the confined launch was not prepared");
-    QProcessEnvironment environment;
-    for (const auto& [name, value] : request.launch_environment->effective_environment.as_object()) {
-        environment.insert(QString::fromStdString(name), QString::fromStdString(value.as_string()));
+    Confined_codex codex(program, root, what_is_different);
+    if (!codex.begins()) return codex.refusal;
+    auto view = codex.open('9');
+    codex.submit(view, message);
+    while (view.input_reason.empty() && (expected_answer.empty() || !shows(view, "assistant", expected_answer))) {
+        view.observe(codex.provider);
     }
-    for (const auto& [name, value] : patch.set) {
-        environment.insert(QString::fromStdString(name), QString::fromStdString(value));
-    }
-    QStringList arguments;
-    for (const auto& argument : *patch.argv) arguments.push_back(QString::fromStdString(argument));
-    QProcess relay;
-    relay.setProcessEnvironment(environment);
-    relay.setWorkingDirectory(QString::fromStdString(request.working_directory));
-    struct Stop { QProcess& relay; ~Stop() { relay.kill(); relay.waitForFinished(2000); } } stop{relay};
-    relay.start(arguments.front(), arguments.mid(1));
-    require(relay.waitForStarted(5000), "the confined relay did not start");
-
-    codex::Chat_provider provider;
-    addon::Session_chat_target target;
-    target.provider_session_id          = "chat";
-    target.working_directory            = request.working_directory;
-    target.launcher_argv                = *patch.argv;
-    target.launch_environment           = *request.launch_environment;
-    target.correlation.transition_nonce = std::string(32, 'b');
-    target.binding                      = patch.session_chat->binding;
-    addon::Session_chat_list_result list;
-    QElapsedTimer timer;
-    timer.start();
-    while (list.candidates.empty()) {
-        require(timer.elapsed() < 8000, "the confined conversation did not begin");
-        list = addon::decode_session_chat_list_result(invoke(provider, "list",
-            addon::encode_session_chat_list_request({target, {}, 32})), nullptr).value();
-        if (list.reason == addon::reason::k_sign_in_required) return list.reason;
-    }
-    const auto id = list.candidates.front().id;
-    View view{std::string(32, '9'), {}, {}, {}, {}, {}};
-    const auto opened = addon::decode_session_chat_open_result(invoke(provider, "open",
-        addon::encode_session_chat_open_request({target, view.stream, id})), nullptr);
-    require(opened && opened->available && opened->input_available, "the confined conversation did not open");
-    const addon::Session_chat_submit_request submit{view.stream, std::string(32, '1'),
-        {{addon::Session_chat_input_kind::TEXT, message, {}, {}}}, {}};
-    require(mutation(provider, "submit", addon::encode_session_chat_submit_request(submit)).disposition ==
-        addon::Session_chat_disposition::ACCEPTED, "the confined conversation took no message");
-    const auto answered = [&] {
-        return std::ranges::any_of(view.records, [&](const auto& record) {
-            return record.role == "assistant" && record.text == expected_answer;
-        });
-    };
-    while (view.input_reason.empty() && (expected_answer.empty() || !answered())) view.observe(provider);
     if (!view.input_reason.empty()) {
-        require(relay.waitForFinished(6000), "Codex went on after it used another tool");
+        require(codex.relay.waitForFinished(6000), "Codex went on after it used another tool");
     }
     return view.input_reason;
+}
+
+// Why an answer failed is part of the conversation: a view that is opened
+// afterwards, as after a lost one, has it as well.
+void verify_failed_answers(const std::string& program, const std::filesystem::path& root)
+{
+    {
+        Confined_codex codex(program, root, "nothing");
+        require(codex.begins(), "the confined conversation did not begin");
+        auto view = codex.open('9');
+        codex.submit(view, "Fail");
+        while (!shows(view, "system", "The model is not there.")) view.observe(codex.provider);
+        auto later = codex.open('8');
+        while (!later.history_complete) later.observe(codex.provider);
+        require(shows(later, "system", "The model is not there.") && later.input_reason.empty(),
+            "a view that opens after an answer failed does not say so");
+    }
+    Confined_codex codex(program, root, "nothing");
+    require(codex.begins(), "the confined conversation did not begin");
+    auto view = codex.open('9');
+    codex.submit(view, "Fail for the key");
+    while (view.input_reason.empty()) view.observe(codex.provider);
+    auto later = codex.open('8');
+    while (!later.history_complete) later.observe(codex.provider);
+    require(view.input_reason == addon::reason::k_sign_in_required && later.input_reason == view.input_reason,
+        "a view that opens after the key was refused takes messages");
 }
 
 void verify_confined_conversations(const std::string& program, const std::filesystem::path& root)
@@ -677,6 +743,7 @@ int main(int argc, char** argv)
         const auto confined = addon::path_from_utf8(root.path().toStdString()) / "confined";
         verify_confined_preparation(argv[2], confined);
         verify_confined_conversations(argv[2], confined);
+        verify_failed_answers(argv[2], confined);
         verify_partial_history(QString::fromStdString(addon::path_to_utf8(helper)), arguments,
             native_environment, target, root.path());
         for (const auto* scenario : {"withdraw", "account", "projection", "capacity", "revert", "close", "runtime"}) {

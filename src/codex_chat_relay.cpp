@@ -686,7 +686,6 @@ private:
         if (method == "turn/started" || method == "turn/completed") {
             const auto turn = parameters.value("turn").toObject();
             thread->working = method == "turn/started";
-            publish(thread_id, "turn", {{"turn", turn}, {"working", thread->working}});
             if (method == "turn/completed") {
                 const auto turn_id = turn.value("id").toString();
                 const auto status = turn.value("status").toString();
@@ -696,7 +695,14 @@ private:
                     const auto entry = thread->items.value(id);
                     if (entry.turn_id == turn_id && entry.state == "streaming") item(thread_id, turn_id, entry.item, state);
                 }
+                // Codex reports errors in its terminal, and a confined one has
+                // none. As an item each view has it, also one that opens later.
+                if (const auto failure = turn.value("error").toObject(); m_guard && !failure.isEmpty()) {
+                    item(thread_id, turn_id, {{"id", "error:" + turn_id}, {"type", "turnError"}, {"error", failure}}, state);
+                }
             }
+            // A view that learns that the work is over knows how it ended.
+            publish(thread_id, "turn", {{"working", thread->working}});
         }
         if (method == "thread/name/updated") {
             thread->metadata.insert("name", parameters.value("threadName"));

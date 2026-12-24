@@ -97,6 +97,14 @@ void end_turn(const QString& text)
         {"id", k_turn}, {"status", "completed"}, {"items", QJsonArray{}}}}}}});
 }
 
+void fail_turn(const char* information, int status)
+{
+    const QJsonObject error{{"message", "The model is not there."},
+        {"codexErrorInfo", QJsonObject{{information, QJsonObject{{"httpStatusCode", status}}}}}};
+    output({{"method", "turn/completed"}, {"params", QJsonObject{{"threadId", k_thread}, {"turn", QJsonObject{
+        {"id", k_turn}, {"status", "failed"}, {"error", error}, {"items", QJsonArray{}}}}}}});
+}
+
 // The message names what the model does with it.
 void turn(const QString& message)
 {
@@ -122,6 +130,14 @@ void turn(const QString& message)
     if (message == "Ask for a command") {
         output({{"id", 7}, {"method", "item/commandExecution/requestApproval"}, {"params", QJsonObject{
             {"threadId", k_thread}, {"turnId", k_turn}, {"itemId", "call-1"}, {"command", "whoami"}}}});
+    }
+    else
+    if (message == "Fail") {
+        fail_turn("responseStreamConnectionFailed", 404);
+    }
+    else
+    if (message == "Fail for the key") {
+        fail_turn("responseStreamConnectionFailed", 401);
     }
 }
 

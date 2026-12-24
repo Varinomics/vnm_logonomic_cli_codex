@@ -196,8 +196,6 @@ public:
                     return stream ? stream->app_action(context, request) : unavailable();
                 }});
         channel->set_features(native_features());
-        const auto* confined = target.binding.find("confined");
-        m_confined = confined && *confined == addon::Json_value(true);
         connection = std::make_unique<Chat_connection>(target.binding, [weak](const auto& event) {
             if (const auto stream = weak.lock()) stream->event(event);
         });
@@ -370,6 +368,13 @@ private:
             }
         }
         else
+        if (type == "turnError") {
+            auto record = make("error", Kind::TEXT);
+            record.role = "system";
+            record.text = error_sentence(native.value("error").toObject()).toStdString();
+            records.push_back(std::move(record));
+        }
+        else
         if (type == "imageView" || type == "imageGeneration") {
             auto record = make("image", Kind::IMAGE);
             auto content = native;
@@ -436,6 +441,11 @@ private:
         const auto native = envelope.value("item").toObject();
         const auto id = native.value("id").toString();
         if (id.isEmpty()) { fail("native_item_invalid"); return; }
+        if (native.value("type") == "turnError" && key_refused(native.value("error").toObject())) {
+            // Nobody can sign in to a confined program or give it another key.
+            channel->set_input_available(false, addon::reason::k_sign_in_required);
+            return;
+        }
         auto projected = project(envelope);
         const auto previous = m_records.constFind(id);
         if (previous == m_records.cend()) m_order.push_back(id);
@@ -453,21 +463,6 @@ private:
         m_items.insert(id, envelope);
         if (envelope.value("state") == "complete" && native.value("type") == "mcpToolCall" &&
             native.value("result").isObject() && !m_widget_loading.contains(id)) schedule_widget(id, native);
-    }
-
-    void add_error(const QString& turn, const QString& sentence)
-    {
-        const auto id = "error:" + turn;
-        Record     record;
-        record.id         = identifier("block:", id.toUtf8());
-        record.message_id = id.toStdString();
-        record.turn_id    = turn.toStdString();
-        record.role       = "system";
-        record.state      = State::FAILED;
-        record.text       = sentence.toStdString();
-        m_order.push_back(id);
-        m_records.insert(id, {std::move(record)});
-        publish();
     }
 
     request_entry_t project_request(const QJsonObject& native, std::uint64_t revision)
@@ -626,20 +621,7 @@ private:
         else
         if (method == "item") { upsert(value); publish(); }
         else
-        if (method == "turn") {
-            set_working(value);
-            const auto turn       = value.value("turn").toObject();
-            const auto turn_error = turn.value("error").toObject();
-            if (m_confined && key_refused(turn_error)) {
-                // Nobody can sign in to a confined program or give it another key.
-                channel->set_input_available(false, addon::reason::k_sign_in_required);
-            }
-            else
-            if (m_confined && !turn_error.isEmpty()) {
-                // Codex reports errors in its terminal, and a confined one has none.
-                add_error(turn.value("id").toString(), error_sentence(turn_error));
-            }
-        }
+        if (method == "turn") set_working(value);
         else
         if (method == "catalogChanged") {
             ++m_generation;
@@ -957,7 +939,6 @@ private:
 
     std::mutex m_mutex;
     bool m_available = false;
-    bool m_confined = false;
     bool m_bootstrap_failed = false;
     std::uint64_t m_generation = 0;
     std::uint64_t m_request_revision = 0;
