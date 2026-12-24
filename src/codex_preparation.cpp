@@ -49,6 +49,18 @@ bool environment_name_equal(std::string_view left, std::string_view right)
 #endif
 }
 
+std::string toml_array(const std::vector<std::string>& values)
+{
+    std::string result = "[";
+    for (const auto& value : values) {
+        if (result.size() > 1) {
+            result += ',';
+        }
+        result += toml_string(value);
+    }
+    return result + ']';
+}
+
 bool add_terminal_title(
     std::vector<std::string>& argv, std::size_t configuration_end,
     const std::optional<std::vector<std::string>>& selected)
@@ -615,6 +627,23 @@ void fail_review_preparation(addon::Invocation_context& context, Review_preparat
               "with only the task's tools.");
 }
 
+bool review_servers_constrained(const addon::Json_value& config, const std::vector<std::string>& task_servers)
+{
+    const auto* servers = config.find("mcp_servers");
+    if (!servers || servers->is_null()) return task_servers.empty();
+    if (!servers->is_object()) return false;
+    for (const auto& name : task_servers) {
+        const auto* server = servers->find(name);
+        if (!server || !server->is_object()) return false;
+    }
+    return std::all_of(servers->as_object().begin(), servers->as_object().end(), [&](const auto& server) {
+        const auto* enabled = server.value.find("enabled");
+        return std::find(task_servers.begin(), task_servers.end(), server.name) != task_servers.end()
+            ? !enabled || *enabled == addon::Json_value(true)
+            : enabled && *enabled == addon::Json_value(false);
+    });
+}
+
 Review_preparation_status prepare_review_arguments(
     const Verified_launch& launch,
     const addon::Structured_prepare_request& request,
@@ -781,7 +810,7 @@ void prepare_session(addon::Invocation_context& context, const addon::Structured
         const auto config = session_configuration(*launch, request, profile->profile_path, result.process.argv, context);
         if (review) {
             auto status = review_configuration_status(config, selection);
-            if (status == Review_preparation_status::READY && !servers_constrained(*config, task_servers)) {
+            if (status == Review_preparation_status::READY && !review_servers_constrained(*config, task_servers)) {
                 status = Review_preparation_status::UNAVAILABLE;
             }
             if (status != Review_preparation_status::READY) {
@@ -884,35 +913,6 @@ std::string toml_string(std::string_view value)
         }
     }
     return result + '"';
-}
-
-std::string toml_array(const std::vector<std::string>& values)
-{
-    std::string result = "[";
-    for (const auto& value : values) {
-        if (result.size() > 1) {
-            result += ',';
-        }
-        result += toml_string(value);
-    }
-    return result + ']';
-}
-
-bool servers_constrained(const addon::Json_value& config, const std::vector<std::string>& task_servers)
-{
-    const auto* servers = config.find("mcp_servers");
-    if (!servers || servers->is_null()) return task_servers.empty();
-    if (!servers->is_object()) return false;
-    for (const auto& name : task_servers) {
-        const auto* server = servers->find(name);
-        if (!server || !server->is_object()) return false;
-    }
-    return std::all_of(servers->as_object().begin(), servers->as_object().end(), [&](const auto& server) {
-        const auto* enabled = server.value.find("enabled");
-        return std::find(task_servers.begin(), task_servers.end(), server.name) != task_servers.end()
-            ? !enabled || *enabled == addon::Json_value(true)
-            : enabled && *enabled == addon::Json_value(false);
-    });
 }
 
 bool hooks_configuration_conflicts(const std::vector<std::string>& argv, std::size_t prefix_size)
