@@ -14,10 +14,13 @@
 #include <QJsonDocument>
 #include <QMap>
 #include <QMimeDatabase>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSet>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <set>
@@ -110,6 +113,43 @@ QJsonArray approval_decisions(const QString& method, const QJsonObject& paramete
     return decisions;
 }
 
+// The provider did not take the key. A 403 does not say so: providers also
+// answer it to a key that may not use this model, and to a message.
+bool key_refused(const QJsonObject& turn_error)
+{
+    const auto information = turn_error.value("codexErrorInfo");
+    if (information == "unauthorized") return true;
+    const auto details = information.toObject();
+    return std::any_of(details.begin(), details.end(), [](const QJsonValue& detail) {
+        return detail.toObject().value("httpStatusCode").toInt() == 401;
+    });
+}
+
+// What a person needs to know of a failed turn: the provider's own sentence,
+// else Codex's, else Codex's name of the error. Codex puts the status before the
+// provider's answer and the address behind it. Answers can hold dumps of data,
+// and addresses in them the key.
+QString error_sentence(const QJsonObject& turn_error)
+{
+    static const QRegularExpression status(R"(^unexpected status \d+ [^:]*: )");
+    static const QRegularExpression origin(R"((?:, (?:url|cf-ray|request id|auth error|auth error code): [^,]*)+$)");
+    static const QRegularExpression dump(R"(\{\s*["']|<[!/a-z])", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression address(R"((https?://)(?:[^\s/@]*@)?([^\s?#"'<>]*)[^\s"'<>]*)");
+    static const QRegularExpression separators(R"([\s:([-]+$)");
+    const auto message  = turn_error.value("message").toString().remove(status).remove(origin);
+    const auto document = QJsonDocument::fromJson(message.toUtf8());
+    const auto answer   = document.isArray() ? document.array().at(0).toObject() : document.object();
+    for (const auto& candidate : {answer.value("error").toObject().value("message"), answer.value("error"),
+             answer.value("message"), answer.value("detail"), QJsonValue(message)})
+    {
+        const auto sentence = candidate.toString().section(dump, 0, 0).trimmed().section('\n', 0, 0)
+            .replace(address, "\\1\\2").remove(separators);
+        if (!sentence.isEmpty()) return sentence;
+    }
+    const auto information = turn_error.value("codexErrorInfo");
+    return information.toString(information.toObject().keys().value(0));
+}
+
 struct request_entry_t
 {
     QJsonObject native;
@@ -155,6 +195,8 @@ public:
                     return stream ? stream->app_action(context, request) : unavailable();
                 }});
         channel->set_features(native_features());
+        const auto* confined = target.binding.find("confined");
+        m_confined = confined && *confined == addon::Json_value(true);
         connection = std::make_unique<Chat_connection>(target.binding, [weak](const auto& event) {
             if (const auto stream = weak.lock()) stream->event(event);
         });
@@ -412,6 +454,21 @@ private:
             native.value("result").isObject() && !m_widget_loading.contains(id)) schedule_widget(id, native);
     }
 
+    void add_error(const QString& turn, const QString& sentence)
+    {
+        const auto id = "error:" + turn;
+        Record     record;
+        record.id         = identifier("block:", id.toUtf8());
+        record.message_id = id.toStdString();
+        record.turn_id    = turn.toStdString();
+        record.role       = "system";
+        record.state      = State::FAILED;
+        record.text       = sentence.toStdString();
+        m_order.push_back(id);
+        m_records.insert(id, {std::move(record)});
+        publish();
+    }
+
     request_entry_t project_request(const QJsonObject& native, std::uint64_t revision)
     {
         request_entry_t entry;
@@ -545,13 +602,38 @@ private:
         const auto params = message.value("params").toObject();
         if (params.contains("streamId") && params.value("streamId").toString().toStdString() != channel->stream_id()) return;
         const auto value = params.value("value").toObject();
-        if (method == "unavailable") { fail("native_stream_unavailable"); return; }
+        if (method == "unavailable") {
+            if (value.value("reason") != addon::reason::k_tool_confinement_violated) {
+                fail("native_stream_unavailable");
+                return;
+            }
+            // The conversation stays readable until its program is gone, so that
+            // the host can learn the reason.
+            m_available = false;
+            channel->set_input_available(false, addon::reason::k_tool_confinement_violated);
+            std::fprintf(stderr, "Codex was ended because it used another tool than those of the host: %s\n",
+                qUtf8Printable(value.value("tool").toString()));
+            return;
+        }
         if (!m_available) return;
         if (method == "reset") reset(value);
         else
         if (method == "item") { upsert(value); publish(); }
         else
-        if (method == "turn") m_active_turn = value.value("activeTurnId").toString();
+        if (method == "turn") {
+            m_active_turn = value.value("activeTurnId").toString();
+            const auto turn       = value.value("turn").toObject();
+            const auto turn_error = turn.value("error").toObject();
+            if (m_confined && key_refused(turn_error)) {
+                // Nobody can sign in to a confined program or give it another key.
+                channel->set_input_available(false, addon::reason::k_sign_in_required);
+            }
+            else
+            if (m_confined && !turn_error.isEmpty()) {
+                // Codex reports errors in its terminal, and a confined one has none.
+                add_error(turn.value("id").toString(), error_sentence(turn_error));
+            }
+        }
         else
         if (method == "catalogChanged") {
             ++m_generation;
@@ -615,6 +697,12 @@ private:
         }
         QJsonObject parameters{{"input", input}, {"clientUserMessageId", QString::fromStdString(request.operation_id)}};
         if (!active.isEmpty()) parameters.insert("expectedTurnId", active);
+        if (!request.note.empty()) {
+            // Codex leaves out a text it had already under the same name.
+            parameters.insert("additionalContext", QJsonObject{
+                {"host_note_" + QString::fromStdString(request.operation_id), QJsonObject{
+                    {"value", QString::fromStdString(request.note)}, {"kind", "application"}}}});
+        }
         const auto reply = rpc(context, active.isEmpty() ? "turn/start" : "turn/steer", parameters);
         const auto receipt = reply.result ? (active.isEmpty() ? reply.result->value("turn").toObject().value("id").toString() :
             reply.result->value("turnId").toString()) : QString{};
@@ -865,6 +953,7 @@ private:
 
     std::mutex m_mutex;
     bool m_available = false;
+    bool m_confined = false;
     bool m_bootstrap_failed = false;
     std::uint64_t m_generation = 0;
     std::uint64_t m_request_revision = 0;
@@ -929,10 +1018,13 @@ void Chat_provider::handle(addon::Invocation_context& context)
         if (!request) { failed(); return; }
         Chat_connection connection(request->target.binding, {});
         addon::Session_chat_list_result result;
+        result.reason = "native_runtime_unavailable";
         if (connection.ready(context)) {
             const auto reply = connection.call(context, "list", {});
+            if (reply.rejected) result.reason = reply.reason;
             if (reply.result) {
                 result.available = true;
+                result.reason.clear();
                 for (const auto& value : reply.result->value("conversations").toArray()) {
                     const auto candidate = value.toObject();
                     const auto id = candidate.value("id").toString().toStdString();
@@ -943,7 +1035,6 @@ void Chat_provider::handle(addon::Invocation_context& context)
                 }
             }
         }
-        if (!result.available) result.reason = "native_runtime_unavailable";
         context.succeed(addon::encode_session_chat_list_result(result));
         return;
     }

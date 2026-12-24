@@ -93,6 +93,48 @@ std::optional<backend_options_t> backend_options(const Verified_launch& launch)
     return result;
 }
 
+addon::Session_chat_preparation unavailable(const char* reason)
+{
+    return addon::Session_chat_preparation{false, Json::object(), reason};
+}
+
+// The adapter and the relay find each other through this, and nobody else.
+std::optional<Json> new_binding()
+{
+    const auto scratch = QProcessEnvironment::systemEnvironment().value("LOGONOMIC_ADDON_SCRATCH_DIR");
+    if (scratch.isEmpty() || !QFileInfo(scratch).isAbsolute() || !QFileInfo(scratch).isDir()) {
+        return std::nullopt;
+    }
+    const auto nonce = addon::random_nonce_hex();
+    const auto token = addon::random_nonce_hex() + addon::random_nonce_hex();
+    const auto registration = QDir(scratch).filePath(QString::fromStdString("codex-chat-" + nonce + ".json")).toUtf8();
+    auto binding = Json::object();
+    binding.set("schema", Json(2));
+    binding.set("nonce", Json(nonce));
+    binding.set("token", Json(token));
+    binding.set("registration", Json(std::string(registration.constData(), registration.size())));
+    return binding;
+}
+
+// Hands the plan to the relay, which the launch starts instead of Codex.
+addon::Session_chat_preparation hand_over(
+    Verified_launch& launch, Json binding, Json plan, const std::vector<std::string>& backend)
+{
+    plan.set("prefix_size", Json(static_cast<std::int64_t>(launch.prefix_size)));
+    auto arguments = Json::array();
+    for (const auto& argument : backend) arguments.push_back(Json(argument));
+    plan.set("backend", std::move(arguments));
+    const auto serialized = addon::serialize_json(plan);
+    if (serialized.size() > addon::k_max_session_chat_binding_bytes) {
+        return unavailable("native_chat_launch_too_large");
+    }
+    std::erase_if(launch.environment, [](const auto& entry) {
+        return entry.first == k_chat_launch_environment || entry.first == k_chat_token_environment;
+    });
+    launch.environment.emplace_back(k_chat_launch_environment, serialized);
+    return {true, std::move(binding), {}};
+}
+
 } // namespace
 
 std::string chat_relay_relative_path()
@@ -104,17 +146,20 @@ std::string chat_relay_relative_path()
 #endif
 }
 
+std::optional<std::string> chat_relay_path()
+{
+    const auto root = addon::path_from_utf8(
+        QProcessEnvironment::systemEnvironment().value("LOGONOMIC_ADDON_PACKAGE_ROOT").toStdString());
+    if (!root.is_absolute()) return std::nullopt;
+    return addon::path_to_utf8(root / addon::path_from_utf8(chat_relay_relative_path()));
+}
+
 addon::Session_chat_preparation prepare_chat_launch(
     Verified_launch& launch, const addon::Environment& environment,
     const std::string& working_directory, addon::Invocation_context& context)
 {
-    const auto unavailable = [](const char* reason) {
-        return addon::Session_chat_preparation{false, Json::object(), reason};
-    };
-    const auto scratch = QProcessEnvironment::systemEnvironment().value("LOGONOMIC_ADDON_SCRATCH_DIR");
-    if (scratch.isEmpty() || !QFileInfo(scratch).isAbsolute() || !QFileInfo(scratch).isDir()) {
-        return unavailable("native_chat_scratch_unavailable");
-    }
+    auto binding = new_binding();
+    if (!binding) return unavailable("native_chat_scratch_unavailable");
     const auto options = backend_options(launch);
     if (!options) return unavailable("native_chat_launcher_unsupported");
     std::vector<std::string> command(launch.argv.begin(), launch.argv.begin() + launch.prefix_size);
@@ -131,29 +176,24 @@ addon::Session_chat_preparation prepare_chat_launch(
     if (!server || server->output.find("--listen") == std::string::npos) {
         return unavailable("native_app_server_unavailable");
     }
-    const auto nonce = addon::random_nonce_hex();
-    const auto token = addon::random_nonce_hex() + addon::random_nonce_hex();
-    const auto registration = QDir(scratch).filePath(QString::fromStdString("codex-chat-" + nonce + ".json")).toUtf8();
-    auto binding = Json::object();
-    binding.set("schema", Json(2));
-    binding.set("nonce", Json(nonce));
-    binding.set("token", Json(token));
-    binding.set("registration", Json(std::string(registration.constData(), registration.size())));
-    auto plan = binding;
-    plan.set("prefix_size", Json(static_cast<std::int64_t>(launch.prefix_size)));
-    auto backend = Json::array();
-    for (const auto& argument : options->arguments) backend.push_back(Json(argument));
-    plan.set("backend", std::move(backend));
+    auto plan = *binding;
     plan.set("initial_overrides", options->initial_overrides);
-    const auto serialized = addon::serialize_json(plan);
-    if (serialized.size() > addon::k_max_session_chat_binding_bytes) {
-        return unavailable("native_chat_launch_too_large");
-    }
-    std::erase_if(launch.environment, [](const auto& entry) {
-        return entry.first == k_chat_launch_environment || entry.first == k_chat_token_environment;
-    });
-    launch.environment.emplace_back(k_chat_launch_environment, serialized);
-    return {true, std::move(binding), {}};
+    return hand_over(launch, std::move(*binding), std::move(plan), options->arguments);
+}
+
+addon::Session_chat_preparation prepare_confined_chat_launch(
+    Verified_launch& launch, const std::vector<std::string>& configuration,
+    const std::filesystem::path& conversation)
+{
+    auto binding = new_binding();
+    if (!binding) return unavailable("native_chat_scratch_unavailable");
+    binding->set("confined", Json(true));
+    auto plan = *binding;
+    plan.set("conversation", Json(addon::path_to_utf8(conversation)));
+    std::vector<std::string> backend(launch.argv.begin(), launch.argv.begin() + launch.prefix_size);
+    backend.insert(backend.end(), configuration.begin(), configuration.end());
+    backend.insert(backend.end(), {"app-server", "--listen", "stdio://"});
+    return hand_over(launch, std::move(*binding), std::move(plan), backend);
 }
 
 } // namespace codex

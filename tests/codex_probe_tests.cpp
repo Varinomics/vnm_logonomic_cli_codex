@@ -1053,6 +1053,13 @@ void launcher_discovery_returns_authenticated_codex_profiles(
     pet_request.ambient_environment.set("PATH", addon::Json_value(path_text(pet_bin)));
     check(addon::encode_candidates(codex::discover_launchers(pet_request)) == expected_pet_json,
         "Codex pet alone discovers the same Codex profiles");
+    auto confined_request = pet_request;
+    confined_request.confined = true;
+    check(codex::discover_launchers(confined_request).empty(),
+        "Codex pet is not offered to a host that confines its program");
+    confined_request.ambient_environment.set("PATH", addon::Json_value(both_paths));
+    check(addon::encode_candidates(codex::discover_launchers(confined_request)) == addon::encode_candidates(candidates),
+        "a host that confines its program is offered every profile with Codex, beside Codex pet");
     for (const auto* script : {"codex", "codex-pet", "codex-pet --model custom", "codex-pet.exe --yolo"}) {
         const auto recognized = codex::recognize_launcher(script, "bash");
         check(recognized && std::string_view(script).starts_with(recognized->program),

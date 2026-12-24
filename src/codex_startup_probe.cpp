@@ -1,4 +1,5 @@
 #include "codex_startup_probe.h"
+#include "codex_app_server_probe.h"
 #include "codex_preparation.h"
 #include "codex_startup_observation.h"
 
@@ -6,19 +7,8 @@
 #include <logonomic_cli_addon/package_source.h>
 #include <logonomic_cli_addon/sha256.h>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
-
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -55,224 +45,38 @@ std::string utf8(const fs::path& path)
     return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
 }
 
-#ifdef _WIN32
-using Socket = SOCKET;
-constexpr Socket k_invalid_socket = INVALID_SOCKET;
-void close_socket(Socket socket) { closesocket(socket); }
-bool nonblocking(Socket socket) { u_long mode = 1; return ioctlsocket(socket, FIONBIO, &mode) == 0; }
-#else
-using Socket = int;
-constexpr Socket k_invalid_socket = -1;
-void close_socket(Socket socket) { close(socket); }
-bool nonblocking(Socket socket) { return fcntl(socket, F_SETFL, O_NONBLOCK) == 0; }
-#endif
-
 class Private_observer
 {
 public:
     Private_observer()
-    {
-#ifdef _WIN32
-        WSADATA data{};
-        m_initialized = WSAStartup(MAKEWORD(2, 2), &data) == 0;
-        if (!m_initialized) return;
-#endif
-        m_listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (m_listener == k_invalid_socket) return;
-#ifdef _WIN32
-        SetHandleInformation(reinterpret_cast<HANDLE>(m_listener), HANDLE_FLAG_INHERIT, 0);
-#else
-        fcntl(m_listener, F_SETFD, FD_CLOEXEC);
-#endif
-        sockaddr_in address{};
-        address.sin_family      = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        address.sin_port        = 0;
-        if (bind(m_listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
-            listen(m_listener, 8) != 0 || !nonblocking(m_listener)) return;
-#ifdef _WIN32
-        int size = sizeof(address);
-#else
-        socklen_t size = sizeof(address);
-#endif
-        if (getsockname(m_listener, reinterpret_cast<sockaddr*>(&address), &size) != 0) return;
-        m_endpoint = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/v1/logs";
-        m_authorization = "Bearer " + addon::random_nonce_hex();
-    }
+    :
+        m_receiver("/v1/logs", [this](std::string_view body) { take(body); })
+    {}
 
-    ~Private_observer()
-    {
-        for (const auto& client : m_clients) close_socket(client.socket);
-        if (m_listener != k_invalid_socket) close_socket(m_listener);
-#ifdef _WIN32
-        if (m_initialized) WSACleanup();
-#endif
-    }
-
-    bool valid() const { return !m_endpoint.empty() && !m_failed; }
-    const std::string& endpoint() const { return m_endpoint; }
-    std::string authorization_environment() const { return "Authorization=Bearer%20" + m_authorization.substr(7); }
+    bool valid() const { return m_receiver.valid() && !m_failed; }
+    std::string endpoint() const { return m_receiver.address() + "/v1/logs"; }
+    std::string authorization_environment() const { return "Authorization=Bearer%20" + m_receiver.token(); }
     bool observed(const std::string& id) const { return !m_failed && m_ids.contains(id); }
-
-    void poll()
-    {
-        while (m_clients.size() < 8) {
-            const Socket client = accept(m_listener, nullptr, nullptr);
-            if (client == k_invalid_socket) break;
-#ifdef _WIN32
-            SetHandleInformation(reinterpret_cast<HANDLE>(client), HANDLE_FLAG_INHERIT, 0);
-#else
-            fcntl(client, F_SETFD, FD_CLOEXEC);
-#ifdef __APPLE__
-            const int no_sigpipe = 1;
-            if (setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) != 0) {
-                close_socket(client);
-                continue;
-            }
-#endif
-#endif
-            if (!nonblocking(client)) { close_socket(client); continue; }
-            m_clients.push_back({client, {}, Clock::now()});
-        }
-        for (auto iterator = m_clients.begin(); iterator != m_clients.end();) {
-            bool close = false;
-            std::array<char, 8192> buffer{};
-            const auto count = recv(iterator->socket, buffer.data(), static_cast<int>(buffer.size()), 0);
-            if (count > 0) iterator->bytes.append(buffer.data(), static_cast<std::size_t>(count));
-            if (count == 0 || iterator->bytes.size() > 1024 * 1024 + 16384 ||
-                Clock::now() - iterator->started > std::chrono::seconds(3)) close = true;
-            const auto boundary = iterator->bytes.find("\r\n\r\n");
-            if (boundary == std::string::npos && iterator->bytes.size() > 16384) close = true;
-            if (!close && boundary != std::string::npos) {
-                std::string headers = iterator->bytes.substr(0, boundary);
-                const bool correct_path = headers.starts_with("POST /v1/logs HTTP/1.1\r\n");
-                std::size_t content_length = 0;
-                bool length_seen = false;
-                bool authorization_seen = false;
-                bool authorized = false;
-                std::string content_type;
-                bool malformed = !correct_path || boundary > 16384;
-                std::size_t cursor = headers.find("\r\n") + 2;
-                while (!malformed && cursor < headers.size()) {
-                    const auto end = headers.find("\r\n", cursor);
-                    const auto line = headers.substr(cursor, end - cursor);
-                    const auto colon = line.find(':');
-                    if (colon == std::string::npos || colon == 0) { malformed = true; break; }
-                    std::string name = line.substr(0, colon);
-                    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : char(c); });
-                    const auto begin = line.find_first_not_of(" \t", colon + 1);
-                    const auto last = line.find_last_not_of(" \t");
-                    const auto value = begin == std::string::npos ? std::string{} : line.substr(begin, last - begin + 1);
-                    if (name == "authorization") {
-                        malformed |= authorization_seen;
-                        authorization_seen = true;
-                        authorized = value == m_authorization;
-                    }
-                    if (name == "content-type") content_type = value;
-                    if (name == "content-length") {
-                        const auto converted = std::from_chars(value.data(), value.data() + value.size(), content_length);
-                        malformed |= length_seen || converted.ec != std::errc{} || converted.ptr != value.data() + value.size() || content_length > 1024 * 1024;
-                        length_seen = true;
-                    }
-                    if (name == "transfer-encoding") malformed = true;
-                    if (end == std::string::npos) break;
-                    cursor = end + 2;
-                }
-                if (malformed || !authorized || !length_seen || content_type != "application/json" ||
-                    iterator->bytes.size() > boundary + 4 + content_length) close = true;
-                else if (iterator->bytes.size() == boundary + 4 + content_length) {
-                    const auto ids = conversation_ids(std::string_view(iterator->bytes).substr(boundary + 4, content_length));
-                    if (ids) {
-                        for (const auto& id : *ids) {
-                            if (m_ids.size() == 64 && !m_ids.contains(id)) { m_failed = true; break; }
-                            m_ids.insert(id);
-                        }
-                    }
-                    else m_failed = true;
-                    constexpr std::string_view response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-#if defined(_WIN32) || defined(__APPLE__)
-                    send(iterator->socket, response.data(), static_cast<int>(response.size()), 0);
-#else
-                    send(iterator->socket, response.data(), response.size(), MSG_NOSIGNAL);
-#endif
-                    close = true;
-                }
-            }
-            if (close) { close_socket(iterator->socket); iterator = m_clients.erase(iterator); }
-            else ++iterator;
-        }
-    }
+    void poll() { m_receiver.poll(); }
 
 private:
-    struct Client
+    void take(std::string_view body)
     {
-        Socket socket;
-        std::string bytes;
-        Clock::time_point started;
-    };
-    Socket m_listener = k_invalid_socket;
-    std::vector<Client> m_clients;
-    std::set<std::string> m_ids;
-    std::string m_endpoint;
-    std::string m_authorization;
-    bool m_failed = false;
-#ifdef _WIN32
-    bool m_initialized = false;
-#endif
-};
-
-std::optional<Json> app_server_call(
-    const Verified_launch& launch, const std::vector<std::string>& configuration,
-    const Environment& environment, const std::string& directory,
-    std::string method, Json parameters, Clock::time_point deadline,
-    addon::Invocation_context& context, Private_observer* observer = nullptr,
-    const std::string& expected = {})
-{
-    std::vector<std::string> argv(launch.argv.begin(), launch.argv.begin() + launch.prefix_size);
-    argv.insert(argv.end(), configuration.begin(), configuration.end());
-    argv.push_back("app-server");
-    addon::Probe_exchange exchange;
-    exchange.initial_input = addon::serialize_json(object({{"id", Json(1)}, {"method", Json("initialize")},
-        {"params", object({{"clientInfo", object({{"name", Json("logonomic-startup-probe")}, {"version", Json("1")}})}})}})) + '\n';
-    std::size_t consumed = 0;
-    bool initialized = false;
-    std::optional<Json> response;
-    exchange.on_output = [&](std::string_view bytes) -> std::optional<std::string> {
-        std::string input;
-        while (true) {
-            const auto end = bytes.find('\n', consumed);
-            if (end == std::string_view::npos) break;
-            const auto message = addon::parse_json(bytes.substr(consumed, end - consumed), {}, nullptr);
-            consumed = end + 1;
-            const auto* id = message ? message->find("id") : nullptr;
-            if (!message || !message->is_object()) return std::nullopt;
-            if (!id || !id->is_integer()) continue;
-            if (message->find("error")) return std::nullopt;
-            const auto* result = message->find("result");
-            if (!result || !result->is_object()) return std::nullopt;
-            if (id->as_integer() == 1 && !initialized) {
-                if (result->as_object().empty()) return std::nullopt;
-                initialized = true;
-                input += "{\"method\":\"initialized\"}\n";
-                input += addon::serialize_json(object({{"id", Json(2)}, {"method", Json(method)}, {"params", parameters}})) + '\n';
-            }
-            else if (id->as_integer() == 2 && initialized && !response) {
-                response = *result;
-                exchange.complete = observer == nullptr;
-            }
+        const auto ids = conversation_ids(body);
+        if (!ids) {
+            m_failed = true;
+            return;
         }
-        return input;
-    };
-    if (observer) {
-        exchange.tick = [&] {
-            observer->poll();
-            exchange.complete = response && observer->observed(expected);
-        };
+        for (const auto& id : *ids) {
+            if (m_ids.size() == 64 && !m_ids.contains(id)) { m_failed = true; break; }
+            m_ids.insert(id);
+        }
     }
-    const int remaining = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
-    if (remaining <= 0 || !run_probe(argv, environment, directory, remaining, context, &exchange) || !exchange.complete) return std::nullopt;
-    return response;
-}
+
+    Loopback_receiver     m_receiver;
+    std::set<std::string> m_ids;
+    bool                  m_failed = false;
+};
 
 class Private_directory
 {
@@ -308,8 +112,8 @@ bool startup_supported(const Verified_launch& launch, const std::vector<std::str
     addon::Invocation_context& context, std::string* error)
 {
     const auto deadline = Clock::now() + std::chrono::seconds(12);
-    const auto config = app_server_call(launch, configuration, environment, working_directory, "config/read",
-        object({{"cwd", Json(working_directory)}, {"includeLayers", Json(false)}}), deadline, context);
+    const auto config = ask_app_server(launch, configuration, environment, working_directory,
+        {"config/read", object({{"cwd", Json(working_directory)}, {"includeLayers", Json(false)}})}, deadline, context);
     const auto* effective = config ? config->find("config") : nullptr;
     if (!effective || !effective->is_object()) {
         *error = "Codex effective startup configuration could not be inspected.";
@@ -351,8 +155,8 @@ bool startup_supported(const Verified_launch& launch, const std::vector<std::str
     const std::string root = utf8(directory.path());
     probe_environment.emplace_back("CODEX_HOME", root);
     probe_environment.emplace_back("OTEL_EXPORTER_OTLP_LOGS_HEADERS", observer.authorization_environment());
-    const auto created = app_server_call(launch, {}, probe_environment, root, "thread/start",
-        object({{"cwd", Json(root)}, {"approvalPolicy", Json("never")}, {"sandbox", Json("read-only")}, {"persistExtendedHistory", Json(true)}}), deadline, context);
+    const auto created = ask_app_server(launch, {}, probe_environment, root,
+        {"thread/start", object({{"cwd", Json(root)}, {"approvalPolicy", Json("never")}, {"sandbox", Json("read-only")}, {"persistExtendedHistory", Json(true)}})}, deadline, context);
     const auto* thread = created ? created->find("thread") : nullptr;
     const std::string id = thread ? text(*thread, "id") : std::string{};
     const auto path = addon::path_from_utf8(thread ? text(*thread, "path") : std::string{}).lexically_normal();
@@ -383,8 +187,9 @@ bool startup_supported(const Verified_launch& launch, const std::vector<std::str
     history.close();
     if (!history) { *error = "Private probe history could not be written."; return false; }
     const std::vector<std::string> arguments{"-c", "otel.exporter={otlp-http={endpoint=" + toml_string(observer.endpoint()) + ",protocol=\"json\"}}", "-c", "otel.log_user_prompt=false"};
-    const auto resumed = app_server_call(launch, arguments, probe_environment, root, "thread/resume",
-        object({{"threadId", Json(id)}, {"cwd", Json(root)}}), deadline, context, &observer, id);
+    const auto resumed = ask_app_server(launch, arguments, probe_environment, root,
+        {"thread/resume", object({{"threadId", Json(id)}, {"cwd", Json(root)}})}, deadline, context, {},
+        [&observer, &id] { observer.poll(); return observer.observed(id); });
     const auto* resumed_thread = resumed ? resumed->find("thread") : nullptr;
     if (!resumed_thread || text(*resumed_thread, "id") != id || !observer.observed(id)) {
         *error = "Installed Codex did not confirm private startup-observer support before the probe deadline.";

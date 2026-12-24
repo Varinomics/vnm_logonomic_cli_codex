@@ -352,14 +352,15 @@ std::vector<addon::Launcher_candidate> discover_launchers(
     for (const auto& member : request.ambient_environment.as_object()) {
         environment.emplace_back(member.name, member.value.as_string());
     }
-    std::string program = "codex-pet";
+    // Codex pet draws in the terminal, and a confined conversation has none.
+    std::string program = request.confined ? "codex" : "codex-pet";
     auto selected = resolve_program(program, environment, {}, Launcher_whitespace::ASCII);
-    if (!selected) {
+    if (!selected && !request.confined) {
         program = "codex";
         selected = resolve_program(program, environment, {}, Launcher_whitespace::ASCII);
-        if (!selected) {
-            return {};
-        }
+    }
+    if (!selected) {
+        return {};
     }
     const auto runner_key = addon::preferred_discovery_runner(
         *selected,

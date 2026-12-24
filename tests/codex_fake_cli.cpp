@@ -3,6 +3,7 @@
 
 #include "codex_current_account_fixture.h"
 #include "codex_chat_native_fixture.h"
+#include "codex_confined_fixture.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -149,6 +150,7 @@ std::vector<std::string> received_arguments([[maybe_unused]] int argc, [[maybe_u
 
 int main(int argc, char** argv)
 {
+    if (const auto result = codex_confined_fixture(argc, argv)) return *result;
     if (const auto result = codex_chat_native_fixture(argc, argv)) return *result;
     if (const char* receipt = std::getenv("CODEX_FIXTURE_RECEIPT")) {
         Json arguments = Json::array();

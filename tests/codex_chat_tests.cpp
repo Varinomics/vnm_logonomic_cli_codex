@@ -4,6 +4,7 @@
 #include "codex_chat_native.h"
 #include "codex_preparation.h"
 
+#include <logonomic_cli_addon/ids.h>
 #include <logonomic_cli_addon/launch_preparation.h>
 #include <logonomic_cli_addon/package_source.h>
 #include <logonomic_cli_addon/session_chat.h>
@@ -25,9 +26,11 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
@@ -106,6 +109,8 @@ struct View
     std::string cursor;
     std::vector<addon::Session_chat_record> records;
     std::map<std::string, addon::Session_chat_pending_request> requests;
+    std::string input_reason;
+    std::optional<addon::Session_chat_history_coverage> history_coverage;
 
     void observe(codex::Chat_provider& provider)
     {
@@ -113,6 +118,8 @@ struct View
             addon::encode_session_chat_observe_request({stream, cursor})), nullptr);
         require(batch.has_value(), "invalid rich batch");
         cursor = batch->cursor;
+        input_reason = batch->input_reason;
+        history_coverage = batch->history_coverage;
         using Kind = addon::Session_chat_change_kind;
         for (const auto& change : batch->changes) {
             if (change.kind == Kind::RESET) { records.clear(); requests.clear(); continue; }
@@ -171,7 +178,7 @@ void verify_response_lifetime(const QString& executable, const QStringList& argu
         require(relay.waitForStarted(5000), "response-lifetime fixture did not start");
         terminal_line(relay, QByteArray("ready:") + k_first);
         codex::Chat_provider provider;
-        View view{std::string(32, '4'), {}, {}, {}};
+        View view{std::string(32, '4'), {}, {}, {}, {}, {}};
         const auto opened = addon::decode_session_chat_open_result(invoke(provider, "open",
             addon::encode_session_chat_open_request({target, view.stream, k_first})), nullptr);
         require(opened && opened->available, "response-lifetime conversation did not open");
@@ -241,6 +248,181 @@ void verify_response_lifetime(const QString& executable, const QStringList& argu
         if (!relay.waitForFinished(3000)) { relay.kill(); relay.waitForFinished(2000); }
         throw std::runtime_error(scenario.toStdString() + ": " + error.what());
     }
+}
+
+// What a host asks for that has two tools and wants no others. The person's
+// profile is one of this test.
+addon::Prepare_request confined_request(
+    const std::string& program, const std::filesystem::path& root, const char* what_is_different)
+{
+    const auto profile = root / "profile";
+    for (const auto* name : {"profile", "work", "program", "conversation"}) {
+        std::filesystem::create_directories(root / name);
+    }
+    std::ofstream(profile / "config.toml") <<
+        "model_provider = \"workshop\"\n"
+        "[model_providers.workshop]\n"
+        "name = \"Workshop\"\n"
+        "base_url = \"https://models.example/v1\"\n"
+        "env_key = \"WORKSHOP_KEY\"\n";
+    addon::Prepare_request request;
+    request.launcher          = {"codex", addon::k_runner_direct, ""};
+    request.launcher_argv     = {program};
+    request.working_directory = addon::path_to_utf8(root / "work");
+    request.title_instruction = "You help in a workshop's program.";
+    request.session_chat.emplace();
+    request.launch_environment.emplace();
+    request.launch_environment->platform_id = addon::host_platform_id();
+    auto& environment = request.launch_environment->effective_environment;
+    const auto own = QProcessEnvironment::systemEnvironment();
+    for (const auto* name : {"PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"}) {
+        if (own.contains(name)) environment.set(name, Json(own.value(name).toStdString()));
+    }
+    environment.set("CODEX_HOME",             Json(addon::path_to_utf8(profile)));
+    environment.set("CODEX_FIXTURE_CONFINED", Json(what_is_different));
+    auto& confinement = request.tool_confinement.emplace();
+    confinement.private_directory      = addon::path_to_utf8(root / "program");
+    confinement.conversation_directory = addon::path_to_utf8(root / "conversation");
+    confinement.server = {"workshop", {program, "--fixture-host-server"}, {"find_parts", "propose-order"}};
+    return request;
+}
+
+addon::Launch_patch confined_patch(const addon::Prepare_request& request)
+{
+    Context preparation;
+    preparation.input = {"prepare", {"launch-preparation", 3}, "prepare", addon::encode_prepare_request(request, 3)};
+    codex::handle_preparation(preparation);
+    require(preparation.succeeded, "a confined launch is answered with a patch");
+    const auto patch = addon::decode_launch_patch(preparation.output, nullptr, 3);
+    addon::Contract_failure failure;
+    require(patch && patch->tool_confinement, "the patch does not say whether the program is confined");
+    if (patch->tool_confinement->enforced &&
+        (!addon::validate_launch_patch(*patch, {}, {}, &failure) ||
+            !addon::validate_tool_confinement_acknowledgment(request.tool_confinement, *patch, &failure)))
+    {
+        throw std::runtime_error("the confined launch violates its contract: " + failure.detail);
+    }
+    return *patch;
+}
+
+void verify_confined_preparation(const std::string& program, const std::filesystem::path& root)
+{
+    const auto refusal = [&](const addon::Prepare_request& request) {
+        const auto patch = confined_patch(request);
+        require(!patch.tool_confinement->enforced && !patch.disposition->prepared && !patch.argv,
+            "a launch that is not confined was prepared");
+        return patch.tool_confinement->reason;
+    };
+    const auto request = confined_request(program, root, "nothing");
+    const auto patch   = confined_patch(request);
+    require(patch.tool_confinement->enforced && patch.disposition->prepared && patch.session_chat->available,
+        "a Codex that offers a model the tools of the host alone is confined");
+    require(patch.tool_confinement->tool_names == request.tool_confinement->server.tools,
+        "the records of the conversation name the tools as their server does");
+    require(patch.tool_confinement->environment_names.front() == "WORKSHOP_KEY",
+        "the variable that holds the person's key is not named");
+    const auto profile = root / "profile";
+    require(std::ranges::find(patch.set, std::pair<std::string, std::string>{
+            "CODEX_HOME", addon::path_to_utf8(profile)}) != patch.set.end(),
+        "a confined Codex does not get the person's profile");
+    require(std::distance(std::filesystem::directory_iterator(profile), {}) == 1,
+        "the preparation left something in the person's profile");
+    require(confined_patch(confined_request(program, root, "tools-in-conversation")).tool_confinement->enforced,
+        "Codex may offer the tools in the conversation");
+
+    const std::string unavailable = addon::reason::k_tool_confinement_unavailable;
+    require(refusal(confined_request(program, root, "own-tool")) == unavailable &&
+        refusal(confined_request(program, root, "own-provider-tool")) == unavailable,
+        "a Codex that offers a tool of its own is not confined");
+    require(refusal(confined_request(program, root, "not-isolated")) ==
+        addon::reason::k_tool_confinement_capability_missing,
+        "a Codex without such conversations is not told apart");
+    auto changed = request;
+    changed.launcher.script_body = "codex --search";
+    changed.launcher_argv.push_back("--search");
+    require(refusal(changed) == addon::reason::k_tool_confinement_launcher_refused,
+        "options of the command could open what the launch closes");
+    changed = request;
+    changed.launch_environment->effective_environment.set("CODEX_HOME", Json(addon::path_to_utf8(root / "nobody")));
+    require(refusal(changed) == addon::reason::k_sign_in_required, "without a profile nobody has signed in");
+}
+
+// One conversation, in which the message makes the model do something. Returns
+// why it takes no more input; then there is no answer of the model.
+std::string confined_conversation(const std::string& program, const std::filesystem::path& root,
+    const char* what_is_different, const std::string& message, const std::string& expected_answer)
+{
+    const auto request = confined_request(program, root, what_is_different);
+    const auto patch   = confined_patch(request);
+    require(patch.tool_confinement->enforced, "the confined launch was not prepared");
+    QProcessEnvironment environment;
+    for (const auto& [name, value] : request.launch_environment->effective_environment.as_object()) {
+        environment.insert(QString::fromStdString(name), QString::fromStdString(value.as_string()));
+    }
+    for (const auto& [name, value] : patch.set) {
+        environment.insert(QString::fromStdString(name), QString::fromStdString(value));
+    }
+    QStringList arguments;
+    for (const auto& argument : *patch.argv) arguments.push_back(QString::fromStdString(argument));
+    QProcess relay;
+    relay.setProcessEnvironment(environment);
+    relay.setWorkingDirectory(QString::fromStdString(request.working_directory));
+    struct Stop { QProcess& relay; ~Stop() { relay.kill(); relay.waitForFinished(2000); } } stop{relay};
+    relay.start(arguments.front(), arguments.mid(1));
+    require(relay.waitForStarted(5000), "the confined relay did not start");
+
+    codex::Chat_provider provider;
+    addon::Session_chat_target target;
+    target.provider_session_id          = "chat";
+    target.working_directory            = request.working_directory;
+    target.launcher_argv                = *patch.argv;
+    target.launch_environment           = *request.launch_environment;
+    target.correlation.transition_nonce = std::string(32, 'b');
+    target.binding                      = patch.session_chat->binding;
+    addon::Session_chat_list_result list;
+    QElapsedTimer timer;
+    timer.start();
+    while (list.candidates.empty()) {
+        require(timer.elapsed() < 8000, "the confined conversation did not begin");
+        list = addon::decode_session_chat_list_result(invoke(provider, "list",
+            addon::encode_session_chat_list_request({target, {}, 32})), nullptr).value();
+        if (list.reason == addon::reason::k_sign_in_required) return list.reason;
+    }
+    const auto id = list.candidates.front().id;
+    View view{std::string(32, '9'), {}, {}, {}, {}, {}};
+    const auto opened = addon::decode_session_chat_open_result(invoke(provider, "open",
+        addon::encode_session_chat_open_request({target, view.stream, id})), nullptr);
+    require(opened && opened->available && opened->input_available, "the confined conversation did not open");
+    const addon::Session_chat_submit_request submit{view.stream, std::string(32, '1'),
+        {{addon::Session_chat_input_kind::TEXT, message, {}, {}}}, {}};
+    require(mutation(provider, "submit", addon::encode_session_chat_submit_request(submit)).disposition ==
+        addon::Session_chat_disposition::ACCEPTED, "the confined conversation took no message");
+    const auto answered = [&] {
+        return std::ranges::any_of(view.records, [&](const auto& record) {
+            return record.role == "assistant" && record.text == expected_answer;
+        });
+    };
+    while (view.input_reason.empty() && (expected_answer.empty() || !answered())) view.observe(provider);
+    if (!view.input_reason.empty()) {
+        require(relay.waitForFinished(6000), "Codex went on after it used another tool");
+    }
+    return view.input_reason;
+}
+
+void verify_confined_conversations(const std::string& program, const std::filesystem::path& root)
+{
+    require(confined_conversation(program, root, "nothing", "Use a tool of the host",
+            "find_parts: brake disc is on shelf 7").empty(),
+        "a tool of the host ended the conversation");
+    for (const auto* message : {"Call another tool", "Run a command", "Ask for a command"}) {
+        if (confined_conversation(program, root, "nothing", message, {}) !=
+            addon::reason::k_tool_confinement_violated)
+        {
+            throw std::runtime_error(std::string("the conversation went on after: ") + message);
+        }
+    }
+    require(confined_conversation(program, root, "signed-out", "Hello", {}) == addon::reason::k_sign_in_required,
+        "nobody has signed in, and the conversation does not say so");
 }
 
 } // namespace
@@ -341,7 +523,7 @@ int main(int argc, char** argv)
             addon::encode_session_chat_list_request({target, {}, 32})), nullptr);
         require(candidates && candidates->available && candidates->candidates.size() == 1 && candidates->candidates.front().id == k_first,
             "candidate list did not reflect the live native runtime");
-        View view{std::string(32, 'a'), {}, {}, {}};
+        View view{std::string(32, 'a'), {}, {}, {}, {}, {}};
         const auto opened = addon::decode_session_chat_open_result(invoke(provider, "open",
             addon::encode_session_chat_open_request({target, view.stream, k_first})), nullptr);
         require(opened && opened->available && opened->conversation_id == k_first && opened->input_available,
@@ -349,6 +531,8 @@ int main(int argc, char** argv)
         while (!view.widget()) view.observe(provider);
         require(view.records.front().text == "**Native question**" && view.records[1].text == "Native answer",
             "snapshot lost native order or Markdown");
+        require(view.history_coverage == addon::Session_chat_history_coverage::COMPLETE,
+            "a conversation that began in this launch is said to have an earlier part");
         const auto widget_record = *view.widget();
         const auto widget = *widget_record.widget;
         const auto html = addon::decode_session_chat_read_resource_result(invoke(provider, "read_resource",
@@ -448,11 +632,14 @@ int main(int argc, char** argv)
         require(pids.size() == 1 && resumes == 0 && retained_submit && final_releases == 1 &&
             forms == 1 && approvals == 1 && tool_calls == 1 && rejected_inputs == 1,
             "shared runtime, loaded-only selection, holder release or first-response arbitration failed");
+        const auto confined = addon::path_from_utf8(root.path().toStdString()) / "confined";
+        verify_confined_preparation(argv[2], confined);
+        verify_confined_conversations(argv[2], confined);
         for (const auto* scenario : {"withdraw", "account", "projection", "capacity", "revert", "close", "runtime"}) {
             verify_response_lifetime(QString::fromStdString(addon::path_to_utf8(helper)), arguments,
                 native_environment, target, root.path(), scenario);
         }
-        std::cout << "Codex protocol fixture: installed launch, selected thread, typed blocks/forms, scoped widgets, response lifetimes and shutdown passed\n";
+        std::cout << "Codex protocol fixture: installed launch, selected thread, typed blocks/forms, scoped widgets, confined tools, response lifetimes and shutdown passed\n";
         return 0;
     }
     catch (const std::exception& error) {

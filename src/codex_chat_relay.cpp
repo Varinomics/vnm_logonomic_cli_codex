@@ -1,4 +1,7 @@
 #include "codex_chat_native.h"
+#include "codex_host_tools.h"
+
+#include <logonomic_cli_addon/ids.h>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -22,7 +25,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <utility>
 
 #ifdef _WIN32
@@ -30,6 +37,11 @@
 #endif
 
 namespace {
+
+namespace addon = logonomic::cli_addon;
+
+// What a peer or a program may still need for what it has at the end.
+constexpr int k_exit_grace_ms = 2000;
 
 QByteArray encoded(const QJsonObject& value)
 {
@@ -73,6 +85,8 @@ struct native_call_t
     QJsonObject parameters;
     QString stream_id;
     bool terminal = false;
+    // The relay itself has asked.
+    std::function<void(const QJsonObject& result)> answered = {};
 };
 
 struct pending_request_t
@@ -84,8 +98,54 @@ struct pending_request_t
     QJsonValue response_id;
 };
 
+/// The tools of a conversation that may use those of the host alone. Codex
+/// offered the model no other before it was started. What it reports of its
+/// tools shows whether it keeps to that.
+class Tool_guard
+{
+public:
+    explicit Tool_guard(const QStringList& tools) : m_tools(tools.begin(), tools.end()) {}
+
+    // The name of a tool in this message that the conversation may not use.
+    std::optional<QString> violation(const QJsonObject& message) const
+    {
+        const auto method     = message.value("method").toString();
+        const auto parameters = message.value("params").toObject();
+        if (method == "item/started" || method == "item/completed") {
+            return foreign_item(parameters.value("item").toObject());
+        }
+        if (method == "item/tool/call") {
+            const auto tool = parameters.value("tool").toString();
+            return m_tools.contains(tool) ? std::nullopt : std::optional(tool);
+        }
+        // A tool asks whether it may run or asks the person. The tools of the
+        // host do nothing of this.
+        if (message.contains("id") && method.startsWith("item/")) {
+            return method;
+        }
+        return std::nullopt;
+    }
+
+private:
+    // Codex has started this tool.
+    std::optional<QString> foreign_item(const QJsonObject& item) const
+    {
+        static const QSet<QString> without_tool{
+            "userMessage", "hookPrompt", "agentMessage", "reasoning", "plan", "contextCompaction"};
+        const auto type = item.value("type").toString();
+        const auto tool = item.value("tool").toString();
+        if (without_tool.contains(type) || (type == "dynamicToolCall" && m_tools.contains(tool))) {
+            return std::nullopt;
+        }
+        return tool.isEmpty() ? type : tool;
+    }
+
+    QSet<QString> m_tools;
+};
+
 /// One stock app-server connection, shared by its stock terminal and rich view.
 /// A terminal unsubscribe releases only its own holder when rich still owns one.
+/// A confined conversation has no terminal; the relay itself begins it.
 class Chat_relay : public QObject
 {
 public:
@@ -103,8 +163,8 @@ public:
             if (error == QProcess::FailedToStart) stop(3);
         });
         connect(&m_backend, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
-            if (!m_stopping) stop(3);
-            if (m_terminal.state() == QProcess::NotRunning) QCoreApplication::exit(m_exit_code);
+            if (!m_stopping && !m_violated) stop(3);
+            if (m_stopping && m_terminal.state() == QProcess::NotRunning) QCoreApplication::exit(m_exit_code);
         });
         connect(&m_terminal, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
             stop(status == QProcess::NormalExit ? code : 3);
@@ -142,6 +202,7 @@ public:
         backend_environment.remove(codex::k_chat_launch_environment);
         backend_environment.remove(codex::k_chat_token_environment);
         m_backend.setProcessEnvironment(backend_environment);
+        if (m_launch.contains("confined") && !read_confinement(backend_environment)) return false;
         auto terminal_arguments = arguments;
         const auto address = QStringLiteral("ws://127.0.0.1:%1").arg(m_server.serverPort());
         terminal_arguments.insert(prefix, "--remote");
@@ -166,7 +227,8 @@ public:
             {"nonce", m_launch.value("nonce")}});
         if (registration.write(receipt) != receipt.size() || !registration.commit()) return false;
         connect(&m_backend, &QProcess::started, this, [this, terminal_arguments] {
-            m_terminal.start(terminal_arguments.front(), terminal_arguments.mid(1));
+            if (m_guard) begin_confined();
+            else m_terminal.start(terminal_arguments.front(), terminal_arguments.mid(1));
         });
         m_backend.start(backend_arguments.front(), backend_arguments.mid(1));
         QTimer::singleShot(15000, this, [this] {
@@ -176,6 +238,83 @@ public:
     }
 
 private:
+    // What the preparation has written down for a confined conversation. It
+    // holds the host's instructions, which can be too long for a variable.
+    bool read_confinement(const QProcessEnvironment& environment)
+    {
+        QFile file(m_launch.value("conversation").toString());
+        if (!file.open(QIODevice::ReadOnly)) return false;
+        const auto conversation = QJsonDocument::fromJson(file.readAll()).object();
+        const auto command      = conversation.value("command").toVariant().toStringList();
+        const auto tools        = conversation.value("tools").toVariant().toStringList();
+        m_thread = conversation.value("thread").toObject();
+        if (command.isEmpty() || tools.isEmpty() || m_thread.isEmpty()) return false;
+        m_guard.emplace(tools);
+        m_tools = std::make_unique<codex::Host_tools>(command, tools, environment,
+            [this](const QString& reason) { give_up(reason); });
+        return true;
+    }
+
+    // Nobody sits at a terminal of Codex, so the relay is its only client.
+    void begin_confined()
+    {
+        ask("initialize",
+            {
+                {"clientInfo",   QJsonObject{{"name", "logonomic"}, {"version", "0"}}},
+                {"capabilities", QJsonObject{{"experimentalApi", true}}},
+            },
+            [this](const QJsonObject&) {
+                m_initialized = true;
+                upstream({{"method", "initialized"}});
+                ask("account/read", {{"refreshToken", false}}, [this](const QJsonObject& answer) {
+                    if (answer.value("requiresOpenaiAuth").toBool() && !answer.value("account").isObject()) {
+                        m_refusal = addon::reason::k_sign_in_required;
+                        return;
+                    }
+                    m_tools->start([this](const QJsonArray& tools) { begin_thread(tools); });
+                });
+            });
+    }
+
+    void begin_thread(const QJsonArray& tools)
+    {
+        m_thread.insert("dynamicTools", tools);
+        ask("thread/start", m_thread, [this](const QJsonObject& result) {
+            if (!result.value("isolatedDynamicTools").toBool()) {
+                m_refusal = addon::reason::k_tool_confinement_unavailable;
+                return;
+            }
+            seed(result, {{}, {}, "thread/start", m_thread, {}, true});
+        });
+    }
+
+    // Without the answer there is no conversation.
+    void ask(const QString& method, const QJsonObject& parameters,
+        std::function<void(const QJsonObject& result)> answered)
+    {
+        upstream({{"id", method}, {"method", method}, {"params", parameters}},
+            {{}, {}, method, parameters, {}, false, std::move(answered)});
+    }
+
+    // Codex wants something of its only client.
+    void answer(const QJsonObject& request)
+    {
+        const auto id = request.value("id");
+        if (request.value("method") != "item/tool/call") {
+            upstream({{"id", id}, {"error", QJsonObject{{"code", -32601}, {"message", "Not offered."}}}});
+            return;
+        }
+        const auto parameters = request.value("params").toObject();
+        m_tools->call(parameters.value("tool").toString(), parameters.value("arguments"),
+            [this, id](const QJsonObject& result) { upstream({{"id", id}, {"result", result}}); });
+    }
+
+    void give_up(const QString& reason)
+    {
+        std::fprintf(stderr, "%s\n", qUtf8Printable(reason));
+        stop(3);
+    }
+
     void send(QWebSocket* peer, const QJsonObject& value)
     {
         if (!peer || peer->state() != QAbstractSocket::ConnectedState) return;
@@ -198,6 +337,10 @@ private:
 
     void upstream(QJsonObject message, native_call_t call = {})
     {
+        if (m_violated) {
+            if (call.peer) error(call.peer, call.id, addon::reason::k_tool_confinement_violated);
+            return;
+        }
         if (m_stopping || m_backend.state() != QProcess::Running ||
             m_backend.bytesToWrite() > static_cast<qint64>(codex::k_chat_native_frame_bytes))
         {
@@ -327,6 +470,10 @@ private:
             return;
         }
         if (method == "list") {
+            if (!m_refusal.isEmpty()) {
+                error(peer, id, m_refusal);
+                return;
+            }
             QJsonArray candidates;
             for (auto it = m_threads.cbegin(); it != m_threads.cend(); ++it) {
                 if (!it->available || it->releasing || (!it->terminal && it->streams.isEmpty())) continue;
@@ -391,7 +538,9 @@ private:
         };
         const auto native_method = parameters.value("method").toString();
         auto native_parameters = parameters.value("params").toObject();
-        if (method != "rpc" || !methods.contains(native_method) ||
+        // Codex would ask the person's servers.
+        const bool beyond_host = m_guard && native_method.startsWith("mcpServer");
+        if (method != "rpc" || !methods.contains(native_method) || beyond_host ||
             (native_parameters.contains("threadId") && native_parameters.value("threadId") != thread_id))
         {
             error(peer, id, "native_operation_unsupported");
@@ -455,7 +604,7 @@ private:
         return true;
     }
 
-    void seed(const QJsonObject& response, const QJsonObject& parameters)
+    void seed(const QJsonObject& response, const native_call_t& call)
     {
         const auto metadata = response.value("thread").toObject();
         const auto id = metadata.value("id").toString();
@@ -474,11 +623,13 @@ private:
         const auto turns = metadata.value("turns").toArray();
         const auto page = response.value("initialTurnsPage").toObject();
         const auto history = page.isEmpty() ? turns : page.value("data").toArray();
-        thread.history_complete = page.isEmpty() ? metadata.value("historyMode").toString() != "paginated" :
-            page.value("nextCursor").isNull();
+        // Codex leaves the turns out of a stored thread that has pages. One
+        // that begins here has none, whatever the way it will be stored.
+        thread.history_complete = call.method == "thread/start" ||
+            (page.isEmpty() ? metadata.value("historyMode").toString() != "paginated" : page.value("nextCursor").isNull());
         QList<QJsonObject> ordered;
         for (const auto& turn : history) ordered.push_back(turn.toObject());
-        if (!page.isEmpty() && parameters.value("initialTurnsPage").toObject().value("sortDirection") != "asc")
+        if (!page.isEmpty() && call.parameters.value("initialTurnsPage").toObject().value("sortDirection") != "asc")
             std::reverse(ordered.begin(), ordered.end());
         for (const auto& turn : ordered) {
             const auto turn_id = turn.value("id").toString();
@@ -622,8 +773,22 @@ private:
         return thread == m_threads.cend() || thread->terminal;
     }
 
+    // Nothing of the message goes further, and what the tool does ends here. The
+    // reader of the conversation learns why before the program is gone.
+    void end_confined(const QString& tool)
+    {
+        m_violated = true;
+        m_backend.kill();
+        const auto threads = m_threads.keys();
+        for (const auto& id : threads) {
+            publish(id, "unavailable", {{"reason", addon::reason::k_tool_confinement_violated}, {"tool", tool}});
+        }
+        QTimer::singleShot(k_exit_grace_ms, this, [this] { stop(3); });
+    }
+
     void read_backend()
     {
+        if (m_violated) return;
         m_input += m_backend.readAllStandardOutput();
         for (;;) {
             const auto end = m_input.indexOf('\n');
@@ -647,6 +812,17 @@ private:
             if (method.isEmpty()) {
                 const auto call = m_calls.take(message.value("id").toString());
                 if (call.method.isEmpty()) continue;
+                if (call.answered) {
+                    // A sign-in that Codex cannot check or renew now shows with
+                    // the first message.
+                    if (message.contains("error") && call.method != "account/read") {
+                        give_up("Codex refused " + call.method + ": " +
+                            message.value("error").toObject().value("message").toString());
+                        return;
+                    }
+                    call.answered(message.value("result").toObject());
+                    continue;
+                }
                 if (call.method == "thread/revert" && message.contains("error")) {
                     m_reverts[call.parameters.value("threadId").toString()].removeOne(
                         call.parameters.value("beforeTurnId").toString());
@@ -656,7 +832,7 @@ private:
                     if (call.terminal && (call.method == "thread/start" || call.method == "thread/resume" ||
                         call.method == "thread/fork"))
                     {
-                        seed(response, call.parameters);
+                        seed(response, call);
                         m_initial_applied = true;
                     }
                     if (call.method == "initialize") m_initialized = true;
@@ -676,6 +852,16 @@ private:
                 message.insert("id", call.id);
                 send(call.peer, message);
                 continue;
+            }
+            if (m_guard) {
+                if (const auto tool = m_guard->violation(message)) {
+                    end_confined(*tool);
+                    return;
+                }
+                if (message.contains("id")) {
+                    answer(message);
+                    continue;
+                }
             }
             if (message.contains("id")) {
                 const auto key = codex::chat_native_id(message.value("id"));
@@ -734,6 +920,8 @@ private:
             upstream({{"id", "release"}, {"method", "thread/unsubscribe"}, {"params", parameters}},
                 {{}, {}, "thread/unsubscribe", parameters, {}, false});
         }
+        // There is no terminal in which a confined conversation could go on.
+        if (m_guard) QTimer::singleShot(0, this, [this] { stop(3); });
     }
 
     void release_stream(const QString& stream_id)
@@ -762,12 +950,13 @@ private:
         const auto peers = m_peers;
         for (auto* peer : peers) peer->close();
         if (m_terminal.state() != QProcess::NotRunning) m_terminal.terminate();
+        if (m_tools) m_tools->close();
         m_backend.closeWriteChannel();
         if (m_backend.state() == QProcess::NotRunning && m_terminal.state() == QProcess::NotRunning) {
             QCoreApplication::exit(code);
             return;
         }
-        QTimer::singleShot(2000, this, [this] {
+        QTimer::singleShot(k_exit_grace_ms, this, [this] {
             if (m_terminal.state() != QProcess::NotRunning) m_terminal.kill();
             if (m_backend.state() != QProcess::NotRunning) m_backend.kill();
             QCoreApplication::exit(m_exit_code);
@@ -776,6 +965,10 @@ private:
 
     QWebSocketServer m_server;
     QJsonObject m_launch;
+    std::optional<Tool_guard> m_guard;
+    std::unique_ptr<codex::Host_tools> m_tools;
+    QJsonObject m_thread;
+    QString m_refusal;
     QByteArray m_token;
     QString m_registration;
     QProcess m_backend;
@@ -792,6 +985,7 @@ private:
     bool m_initialized = false;
     bool m_initial_applied = false;
     bool m_stopping = false;
+    bool m_violated = false;
     int m_exit_code = 3;
 };
 

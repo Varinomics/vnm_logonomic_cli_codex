@@ -62,6 +62,13 @@ function(codex_target target)
     target_link_libraries(${target} PRIVATE logonomic_cli_addon_sdk::sdk)
     logonomic_cli_addon_sdk_configure_target(${target})
 endfunction()
+function(codex_target_toml target)
+    if(TARGET tomlplusplus::tomlplusplus)
+        target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus)
+    else()
+        target_include_directories(${target} SYSTEM PRIVATE "${CODEX_TOML_INCLUDE_DIR}")
+    endif()
+endfunction()
 
 add_library(codex_provider STATIC
     src/codex_chat.cpp
@@ -70,7 +77,9 @@ add_library(codex_provider STATIC
     src/codex_chat_native.cpp
     src/codex_account_refresh.cpp
     src/codex_accounts.cpp
+    src/codex_app_server_probe.cpp
     src/codex_pet.cpp
+    src/codex_confinement.cpp
     src/codex_context.cpp
     src/codex_conversation.cpp
     src/codex_conversation_source.cpp
@@ -92,6 +101,7 @@ add_library(codex_provider STATIC
     src/codex_usage_temporal.cpp
     src/codex_usage_records.cpp)
 codex_target(codex_provider)
+codex_target_toml(codex_provider)
 target_include_directories(codex_provider PUBLIC src)
 target_link_libraries(codex_provider PUBLIC logonomic_cli_addon_sdk::sdk
     logonomic_cli_addon_sdk::filesystem_observer Qt6::WebSockets)
@@ -177,14 +187,10 @@ target_link_libraries(codex_helper PRIVATE codex_provider)
 codex_target(codex_helper)
 add_executable(codex_pet_helper src/codex_pet_helper.cpp src/codex_pet_inspection.cpp)
 codex_target(codex_pet_helper)
-if(TARGET tomlplusplus::tomlplusplus)
-    target_link_libraries(codex_pet_helper PRIVATE tomlplusplus::tomlplusplus)
-else()
-    target_include_directories(codex_pet_helper SYSTEM PRIVATE "${CODEX_TOML_INCLUDE_DIR}")
-endif()
+codex_target_toml(codex_pet_helper)
 logonomic_cli_addon_add_launch_bridge(codex_launch_bridge)
 codex_target(codex_launch_bridge)
-add_executable(codex_chat_relay src/codex_chat_relay.cpp src/codex_chat_native.cpp)
+add_executable(codex_chat_relay src/codex_chat_relay.cpp src/codex_chat_native.cpp src/codex_host_tools.cpp)
 target_link_libraries(codex_chat_relay PRIVATE Qt6::WebSockets)
 codex_target(codex_chat_relay)
 add_executable(codex_quota_helper src/codex_quota_helper.cpp src/codex_quota_exchange.cpp
@@ -286,7 +292,8 @@ endif()
 codex_target(codex_terminal_identity_tests)
 add_test(NAME codex_terminal_identity_tests COMMAND codex_terminal_identity_tests)
 set_tests_properties(codex_terminal_identity_tests PROPERTIES TIMEOUT 30)
-add_executable(codex_fake_cli tests/codex_fake_cli.cpp tests/codex_chat_native_fixture.cpp)
+add_executable(codex_fake_cli tests/codex_fake_cli.cpp tests/codex_chat_native_fixture.cpp
+    tests/codex_confined_fixture.cpp)
 target_link_libraries(codex_fake_cli PRIVATE Qt6::WebSockets)
 add_dependencies(codex_resume_tests codex_fake_cli)
 codex_target(codex_fake_cli)

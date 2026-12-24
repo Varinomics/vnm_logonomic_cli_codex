@@ -2,6 +2,7 @@
 #include "codex_chat_launch.h"
 #include "codex_jsonl.h"
 #include "codex_accounts.h"
+#include "codex_confinement.h"
 #include "codex_conversation.h"
 #include "codex_conversation_source.h"
 #include "codex_launcher.h"
@@ -15,8 +16,6 @@
 #include <logonomic_cli_addon/launcher_utilities.h>
 #include <logonomic_cli_addon/package_source.h>
 #include <logonomic_cli_addon/session_contracts.h>
-
-#include <QProcessEnvironment>
 
 #include <algorithm>
 #include <charconv>
@@ -48,18 +47,6 @@ bool environment_name_equal(std::string_view left, std::string_view right)
 #else
     return left == right;
 #endif
-}
-
-std::string toml_array(const std::vector<std::string>& values)
-{
-    std::string result = "[";
-    for (const auto& value : values) {
-        if (result.size() > 1) {
-            result += ',';
-        }
-        result += toml_string(value);
-    }
-    return result + ']';
 }
 
 bool add_terminal_title(
@@ -211,6 +198,12 @@ void prepare_interactive(addon::Invocation_context& context)
         context.fail(addon::Result_status::FAILED, failure.reason_code, failure.detail);
         return;
     }
+    if (request->tool_confinement) {
+        const auto patch = prepare_confined_launch(*request, context);
+        if (context.cancel_requested()) context.fail(addon::Result_status::CANCELLED, "cancelled");
+        else context.succeed(addon::encode_launch_patch(patch, 3));
+        return;
+    }
     addon::Session_launch_context account;
     account.launcher           = request->launcher;
     account.account_context    = request->account_context;
@@ -283,14 +276,12 @@ void prepare_interactive(addon::Invocation_context& context)
     }
     patch.argv            = launch->argv;
     if (native_chat) {
-        const auto package_root = addon::path_from_utf8(
-            QProcessEnvironment::systemEnvironment().value("LOGONOMIC_ADDON_PACKAGE_ROOT").toStdString());
-        if (!package_root.is_absolute()) {
+        const auto relay = chat_relay_path();
+        if (!relay) {
             context.fail(addon::Result_status::UNAVAILABLE, "native_chat_package_unavailable");
             return;
         }
-        patch.argv->insert(patch.argv->begin(),
-            addon::path_to_utf8(package_root / addon::path_from_utf8(chat_relay_relative_path())));
+        patch.argv->insert(patch.argv->begin(), *relay);
     }
     patch.profile_storage = request->profile_storage;
     patch.account_context = request->account_context;
@@ -624,23 +615,6 @@ void fail_review_preparation(addon::Invocation_context& context, Review_preparat
               "with only the task's tools.");
 }
 
-bool review_servers_constrained(const addon::Json_value& config, const std::vector<std::string>& task_servers)
-{
-    const auto* servers = config.find("mcp_servers");
-    if (!servers || servers->is_null()) return task_servers.empty();
-    if (!servers->is_object()) return false;
-    for (const auto& name : task_servers) {
-        const auto* server = servers->find(name);
-        if (!server || !server->is_object()) return false;
-    }
-    return std::all_of(servers->as_object().begin(), servers->as_object().end(), [&](const auto& server) {
-        const auto* enabled = server.value.find("enabled");
-        return std::find(task_servers.begin(), task_servers.end(), server.name) != task_servers.end()
-            ? !enabled || *enabled == addon::Json_value(true)
-            : enabled && *enabled == addon::Json_value(false);
-    });
-}
-
 Review_preparation_status prepare_review_arguments(
     const Verified_launch& launch,
     const addon::Structured_prepare_request& request,
@@ -807,7 +781,7 @@ void prepare_session(addon::Invocation_context& context, const addon::Structured
         const auto config = session_configuration(*launch, request, profile->profile_path, result.process.argv, context);
         if (review) {
             auto status = review_configuration_status(config, selection);
-            if (status == Review_preparation_status::READY && !review_servers_constrained(*config, task_servers)) {
+            if (status == Review_preparation_status::READY && !servers_constrained(*config, task_servers)) {
                 status = Review_preparation_status::UNAVAILABLE;
             }
             if (status != Review_preparation_status::READY) {
@@ -910,6 +884,35 @@ std::string toml_string(std::string_view value)
         }
     }
     return result + '"';
+}
+
+std::string toml_array(const std::vector<std::string>& values)
+{
+    std::string result = "[";
+    for (const auto& value : values) {
+        if (result.size() > 1) {
+            result += ',';
+        }
+        result += toml_string(value);
+    }
+    return result + ']';
+}
+
+bool servers_constrained(const addon::Json_value& config, const std::vector<std::string>& task_servers)
+{
+    const auto* servers = config.find("mcp_servers");
+    if (!servers || servers->is_null()) return task_servers.empty();
+    if (!servers->is_object()) return false;
+    for (const auto& name : task_servers) {
+        const auto* server = servers->find(name);
+        if (!server || !server->is_object()) return false;
+    }
+    return std::all_of(servers->as_object().begin(), servers->as_object().end(), [&](const auto& server) {
+        const auto* enabled = server.value.find("enabled");
+        return std::find(task_servers.begin(), task_servers.end(), server.name) != task_servers.end()
+            ? !enabled || *enabled == addon::Json_value(true)
+            : enabled && *enabled == addon::Json_value(false);
+    });
 }
 
 bool hooks_configuration_conflicts(const std::vector<std::string>& argv, std::size_t prefix_size)

@@ -129,7 +129,12 @@ int backend()
         QJsonObject result;
         if (method == "initialize") result.insert("userAgent", "stock-protocol-fixture");
         else
-        if (method == "thread/start") result.insert("thread", thread(++starts == 1 ? k_first : k_second));
+        if (method == "thread/start") {
+            // Codex stores a thread in pages from its start.
+            auto started = thread(++starts == 1 ? k_first : k_second);
+            started.insert("historyMode", "paginated");
+            result.insert("thread", started);
+        }
         else
         if (method == "thread/resume") result.insert("thread", thread(parameters.value("threadId").toString()));
         else

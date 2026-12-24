@@ -50,7 +50,8 @@ shared channel sends bounded acknowledged changes and text append chunks.
 Native resume snapshots are captured in the same subscription ordering as
 subsequent events. A lazy TUI resume requests a bounded native full-item page.
 The result explicitly distinguishes complete history from a retained window;
-it never claims that a truncated page is the whole conversation. Native revert
+it never claims that a truncated page is the whole conversation. One that begins
+with `thread/start` is complete, although Codex stores it in pages too. Native revert
 events remove the known reverted suffix and reset content/resource authority.
 An uncorrelated history replacement requires a fresh selection.
 
@@ -59,6 +60,12 @@ precondition. Native local-image and local-audio inputs preserve host-selected
 paths. Generic file input is unavailable because the inspected native
 `UserInput` union has no arbitrary-file variant. The provider does not replace
 or inject the TUI editor draft.
+
+A note of `session-chat-note@1` goes with the turn as `additionalContext` of
+the kind `application`. Codex gives it to the model as a message of the
+developer and makes no item of it, so no view shows it. Codex leaves out a
+context that is equal to the last one with the same name; the name contains the
+operation ID, so an equal note is given again.
 
 Native local media and inline image/audio data are captured as immutable opaque
 resources. Missing media remains explicitly unavailable; native URLs are not
@@ -125,6 +132,39 @@ Supported native actions use `mcpServer/tool/call`. The browser bridge receives
 native content, structured results, metadata and tool errors. A tool catalog
 entry is permission to expose the native route, not a bypass of the native
 runtime's enabled-tool or network policy checks.
+
+## Confined launches
+
+A launch with `tool-confinement@1` runs Codex in the person's own profile, with
+the sign-in, the providers and the model that the person has set up there. Codex
+renews the sign-in itself, as in any other session, and the package never reads
+it. Only `codex` without options can be confined; the search offers every signed-in
+profile, and `CODEX_HOME` of the launcher or of the environment selects one.
+
+The packaged relay is the only client of the app-server then; no Codex terminal
+page runs. It starts one ephemeral thread with `isolatedDynamicTools`, no
+environments and the host's instructions. In such a thread Codex leaves out the
+person's hooks, MCP servers, plug-ins, skills, instructions and memories, and it
+has no tool of its own. The relay starts the host's MCP server, offers its tools
+as dynamic tools, and passes on the calls. A tool that the server does not list,
+or the end of the server, ends the program.
+
+Before the launch the adapter asks this Codex with a private, empty home which
+tools it offers a model in such a thread. The message goes to a receiver on the
+loopback interface. Anything but exactly the host's tools gives
+`tool_confinement_unavailable`. A Codex whose answer to `thread/start` does not
+confirm the isolation gives `tool_confinement_capability_missing`. While the
+conversation runs, any other kind of item or request ends it with
+`tool_confinement_violated`.
+
+Codex stores nothing of an ephemeral thread in the profile. Its database, its log
+and its temporary files go to the host's conversation directory, and the person's
+own telemetry is switched off. Codex asks nobody but the person's provider. In the
+profile it writes the identifier of its installation and the log of its sandbox,
+which hold nothing of the conversation.
+
+A profile without a sign-in gives `sign_in_required`. A sign-in that has ended, or
+that a provider refuses, gives it with the first message.
 
 ## Packaging and focused verification
 
