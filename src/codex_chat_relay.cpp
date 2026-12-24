@@ -65,7 +65,7 @@ struct thread_entry_t
     bool terminal = false;
     bool releasing = false;
     bool available = true;
-    bool history_complete = true;
+    bool whole_history = true;
     bool seeding = false;
     bool working = false;   // a turn is running
     qsizetype bytes = 0;
@@ -569,7 +569,7 @@ private:
             if (request.thread_id == thread_id && !request.claimed) pending.push_back(request.request);
         }
         return {{"thread", thread.metadata}, {"items", items}, {"pending", pending},
-            {"historyComplete", thread.history_complete}, {"working", thread.working}};
+            {"wholeHistory", thread.whole_history}, {"working", thread.working}};
     }
 
     void publish(const QString& thread_id, const QString& method, const QJsonObject& value)
@@ -625,7 +625,7 @@ private:
         const auto history = page.isEmpty() ? turns : page.value("data").toArray();
         // Codex leaves the turns out of a stored thread that has pages. One
         // that begins here has none, whatever the way it will be stored.
-        thread.history_complete = call.method == "thread/start" ||
+        thread.whole_history = call.method == "thread/start" ||
             (page.isEmpty() ? metadata.value("historyMode").toString() != "paginated" : page.value("nextCursor").isNull());
         QList<QJsonObject> ordered;
         for (const auto& turn : history) ordered.push_back(turn.toObject());

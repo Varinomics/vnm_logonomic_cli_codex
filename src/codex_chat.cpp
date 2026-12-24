@@ -572,9 +572,9 @@ private:
         channel->set_features(native_features());
         channel->set_input_available(true);
         set_working(snapshot);
-        const bool complete = snapshot.value("historyComplete").toBool();
-        channel->set_history_state(complete, complete ? addon::Session_chat_history_coverage::COMPLETE :
-            addon::Session_chat_history_coverage::RETAINED_WINDOW);
+        // The snapshot is all that the view gets of what was before.
+        channel->set_history_state(true, snapshot.value("wholeHistory").toBool() ?
+            addon::Session_chat_history_coverage::COMPLETE : addon::Session_chat_history_coverage::RETAINED_WINDOW);
         for (const auto& item : snapshot.value("items").toArray()) upsert(item.toObject());
         for (const auto& value : snapshot.value("pending").toArray()) {
             auto entry = project_request(value.toObject(), ++m_request_revision);

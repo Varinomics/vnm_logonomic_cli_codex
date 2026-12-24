@@ -143,7 +143,12 @@ int backend()
             result.insert("thread", started);
         }
         else
-        if (method == "thread/resume") result.insert("thread", thread(parameters.value("threadId").toString()));
+        if (method == "thread/resume") {
+            auto resumed = thread(parameters.value("threadId").toString());
+            resumed.insert("historyMode", "paginated");
+            result.insert("initialTurnsPage", QJsonObject{{"data", resumed.take("turns")}, {"nextCursor", "earlier"}});
+            result.insert("thread", resumed);
+        }
         else
         if (method == "thread/unsubscribe") result.insert("status", "unsubscribed");
         else
@@ -281,6 +286,9 @@ int terminal(int argc, char** argv, const QStringList& arguments)
             QMetaObject::invokeMethod(&application, [&, line] {
                 if (line == "switch") send({{"id", "terminal-unsubscribe"}, {"method", "thread/unsubscribe"},
                     {"params", QJsonObject{{"threadId", current}}}});
+                else
+                if (line == "resume") send({{"id", "terminal-start"}, {"method", "thread/resume"},
+                    {"params", QJsonObject{{"threadId", k_second}, {"excludeTurns", true}}}});
                 else
                 if (line == "answer") send({{"id", "approval-original"}, {"result", QJsonObject{{"decision", "accept"}}}});
                 else

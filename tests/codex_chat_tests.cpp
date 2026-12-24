@@ -110,6 +110,7 @@ struct View
     std::vector<addon::Session_chat_record> records;
     std::map<std::string, addon::Session_chat_pending_request> requests;
     std::string input_reason;
+    bool history_complete = false;
     std::optional<addon::Session_chat_history_coverage> history_coverage;
     std::optional<bool> working;
 
@@ -120,6 +121,7 @@ struct View
         require(batch.has_value(), "invalid rich batch");
         cursor = batch->cursor;
         input_reason = batch->input_reason;
+        history_complete = batch->history_complete;
         history_coverage = batch->history_coverage;
         working = batch->working;
         using Kind = addon::Session_chat_change_kind;
@@ -251,6 +253,31 @@ void verify_response_lifetime(const QString& executable, const QStringList& argu
         if (!relay.waitForFinished(3000)) { relay.kill(); relay.waitForFinished(2000); }
         throw std::runtime_error(scenario.toStdString() + ": " + error.what());
     }
+}
+
+// Of a long conversation Codex gives the end. The view has all it will get then.
+void verify_partial_history(const QString& executable, const QStringList& arguments,
+    QProcessEnvironment environment, const addon::Session_chat_target& target, const QString& directory)
+{
+    QProcess relay;
+    struct Stop { QProcess& relay; ~Stop() { relay.kill(); relay.waitForFinished(2000); } } stop{relay};
+    environment.insert("CODEX_FIXTURE_RICH_LOG", directory + "/native-resumed.jsonl");
+    relay.setProcessEnvironment(environment);
+    relay.setWorkingDirectory(directory);
+    relay.start(executable, arguments);
+    require(relay.waitForStarted(5000), "the relay of a resumed conversation did not start");
+    terminal_line(relay, QByteArray("ready:") + k_first);
+    relay.write("resume\n");
+    terminal_line(relay, QByteArray("ready:") + k_second);
+    codex::Chat_provider provider;
+    View view{.stream = std::string(32, '4')};
+    const auto opened = addon::decode_session_chat_open_result(invoke(provider, "open",
+        addon::encode_session_chat_open_request({target, view.stream, k_second})), nullptr);
+    require(opened && opened->available, "a resumed conversation did not open");
+    while (view.records.empty()) view.observe(provider);
+    require(view.history_coverage == addon::Session_chat_history_coverage::RETAINED_WINDOW,
+        "the end of a conversation is said to be the whole");
+    require(view.history_complete, "a view waits for a history that does not come");
 }
 
 // What a host asks for that has two tools and wants no others. The person's
@@ -650,6 +677,8 @@ int main(int argc, char** argv)
         const auto confined = addon::path_from_utf8(root.path().toStdString()) / "confined";
         verify_confined_preparation(argv[2], confined);
         verify_confined_conversations(argv[2], confined);
+        verify_partial_history(QString::fromStdString(addon::path_to_utf8(helper)), arguments,
+            native_environment, target, root.path());
         for (const auto* scenario : {"withdraw", "account", "projection", "capacity", "revert", "close", "runtime"}) {
             verify_response_lifetime(QString::fromStdString(addon::path_to_utf8(helper)), arguments,
                 native_environment, target, root.path(), scenario);
