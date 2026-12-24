@@ -75,6 +75,7 @@ int backend()
 {
     int starts = 0;
     int answers = 0;
+    QString ended;
     const auto scenario = qEnvironmentVariable("CODEX_FIXTURE_RICH_SCENARIO");
     QHash<QString, QString> callbacks;
     QHash<QString, QString> withdrawn;
@@ -115,16 +116,22 @@ int backend()
                 continue;
             }
             event("serverRequest/resolved", {{"threadId", thread_id}, {"requestId", id}});
-            if (scenario.isEmpty() && ++answers == 2) event("turn/completed", {{"threadId", thread_id},
-                {"turn", QJsonObject{{"id", "turn-live"}, {"status", "completed"}, {"items", QJsonArray{}}}}});
+            // The turn has ended, and the report of that is still on its way
+            // when the next input is sent.
+            if (scenario.isEmpty() && ++answers == 2) ended = thread_id;
             continue;
         }
         if (id.isUndefined()) continue;
         const auto input = parameters.value("input").toArray();
         const auto prompt = input.isEmpty() ? QString{} : input.first().toObject().value("text").toString();
-        if ((method == "turn/start" || method == "turn/steer") && prompt == "Reject") {
+        if (method == "turn/start" && prompt == "Reject") {
             output({{"id", id}, {"error", QJsonObject{{"code", -32602}, {"message", "fixture native input rejected"}}}});
             continue;
+        }
+        if (!ended.isEmpty() && method == "turn/start") {
+            event("turn/completed", {{"threadId", ended},
+                {"turn", QJsonObject{{"id", "turn-live"}, {"status", "completed"}, {"items", QJsonArray{}}}}});
+            ended.clear();
         }
         QJsonObject result;
         if (method == "initialize") result.insert("userAgent", "stock-protocol-fixture");
@@ -169,8 +176,6 @@ int backend()
             result = {{"content", QJsonArray{}}, {"structuredContent", parameters.value("arguments")},
                 {"_meta", QJsonObject{{"native", true}}}, {"isError", false}};
         }
-        else
-        if (method == "turn/steer") result = {{"turnId", "turn-live"}};
         else
         if (method == "turn/start") result = {{"turn", QJsonObject{{"id", "turn-live"}, {"status", "inProgress"}, {"items", QJsonArray{}}}}};
         else {

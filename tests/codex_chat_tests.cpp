@@ -585,6 +585,9 @@ int main(int argc, char** argv)
             addon::Session_chat_disposition::UNCERTAIN, "form response replay lost its uncertain receipt");
         while (!view.requests.empty()) view.observe(provider);
 
+        submit.operation_id = std::string(32, '7'); submit.inputs.front().text = "At the last moment";
+        require(mutation(provider, "submit", addon::encode_session_chat_submit_request(submit)).disposition ==
+            addon::Session_chat_disposition::ACCEPTED, "a message was refused because its turn had just ended");
         submit.operation_id = std::string(32, '8'); submit.inputs.front().text = "Reject";
         const auto refused_input = addon::encode_session_chat_submit_request(submit);
         require(mutation(provider, "submit", refused_input).disposition == addon::Session_chat_disposition::REJECTED &&

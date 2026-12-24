@@ -562,7 +562,6 @@ private:
         m_resources.clear(); m_files.clear(); m_widgets.clear(); m_widget_loading.clear();
         const auto thread = snapshot.value("thread").toObject();
         m_title = thread.value("name").toString(thread.value("preview").toString());
-        m_active_turn = snapshot.value("activeTurnId").toString();
         m_available = true;
         channel->set_features(native_features());
         channel->set_input_available(true);
@@ -621,7 +620,6 @@ private:
         if (method == "item") { upsert(value); publish(); }
         else
         if (method == "turn") {
-            m_active_turn = value.value("activeTurnId").toString();
             const auto turn       = value.value("turn").toObject();
             const auto turn_error = turn.value("error").toObject();
             if (m_confined && key_refused(turn_error)) {
@@ -689,23 +687,21 @@ private:
             }
             else return rejected("native_file_input_unsupported");
         }
-        QString active;
         {
             std::lock_guard guard(m_mutex);
             if (!m_available) return unavailable();
-            active = m_active_turn;
         }
         QJsonObject parameters{{"input", input}, {"clientUserMessageId", QString::fromStdString(request.operation_id)}};
-        if (!active.isEmpty()) parameters.insert("expectedTurnId", active);
         if (!request.note.empty()) {
             // Codex leaves out a text it had already under the same name.
             parameters.insert("additionalContext", QJsonObject{
                 {"host_note_" + QString::fromStdString(request.operation_id), QJsonObject{
                     {"value", QString::fromStdString(request.note)}, {"kind", "application"}}}});
         }
-        const auto reply = rpc(context, active.isEmpty() ? "turn/start" : "turn/steer", parameters);
-        const auto receipt = reply.result ? (active.isEmpty() ? reply.result->value("turn").toObject().value("id").toString() :
-            reply.result->value("turnId").toString()) : QString{};
+        // Codex gives the input to a running turn or starts one. Only it knows
+        // whether the turn seen here still takes input.
+        const auto reply = rpc(context, "turn/start", parameters);
+        const auto receipt = reply.result ? reply.result->value("turn").toObject().value("id").toString() : QString{};
         if (reply.result && receipt.isEmpty()) return {Disposition::UNCERTAIN, "native_reply_invalid", {}, addon::Json_value::object(), {}};
         return outcome(reply, receipt.toStdString());
     }
@@ -958,7 +954,6 @@ private:
     std::uint64_t m_generation = 0;
     std::uint64_t m_request_revision = 0;
     QString m_title;
-    QString m_active_turn;
     QList<QJsonObject> m_queued;
     qsizetype m_queued_bytes = 0;
     QList<QString> m_order;

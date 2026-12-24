@@ -62,7 +62,6 @@ struct thread_entry_t
     QList<QString> order;
     QHash<QString, native_item_t> items;
     QSet<QString> streams;
-    QString active_turn;
     bool terminal = false;
     bool releasing = false;
     bool available = true;
@@ -533,7 +532,7 @@ private:
             return;
         }
         static const QSet<QString> methods{
-            "turn/start", "turn/steer", "mcpServer/resource/read", "mcpServer/tool/call", "mcpServerStatus/list",
+            "turn/start", "mcpServer/resource/read", "mcpServer/tool/call", "mcpServerStatus/list",
             "thread/items/list", "thread/items/read", "thread/turns/list"
         };
         const auto native_method = parameters.value("method").toString();
@@ -569,7 +568,7 @@ private:
             if (request.thread_id == thread_id && !request.claimed) pending.push_back(request.request);
         }
         return {{"thread", thread.metadata}, {"items", items}, {"pending", pending},
-            {"activeTurnId", thread.active_turn}, {"historyComplete", thread.history_complete}};
+            {"historyComplete", thread.history_complete}};
     }
 
     void publish(const QString& thread_id, const QString& method, const QJsonObject& value)
@@ -618,7 +617,6 @@ private:
         thread.seeding = true;
         thread.items.clear();
         thread.order.clear();
-        thread.active_turn.clear();
         thread.bytes = 0;
         const auto turns = metadata.value("turns").toArray();
         const auto page = response.value("initialTurnsPage").toObject();
@@ -634,7 +632,6 @@ private:
         for (const auto& turn : ordered) {
             const auto turn_id = turn.value("id").toString();
             const auto status = turn.value("status").toString();
-            if (status == "inProgress") thread.active_turn = turn_id;
             for (const auto& value : turn.value("items").toArray()) {
                 const auto entry = value.toObject();
                 const bool completed = (entry.contains("completedAtMs") && !entry.value("completedAtMs").isNull()) ||
@@ -685,8 +682,7 @@ private:
         if (thread == m_threads.end() || !thread->available) return;
         if (method == "turn/started" || method == "turn/completed") {
             const auto turn = parameters.value("turn").toObject();
-            thread->active_turn = method == "turn/started" ? turn.value("id").toString() : QString{};
-            publish(thread_id, "turn", {{"activeTurnId", thread->active_turn}, {"turn", turn}});
+            publish(thread_id, "turn", {{"turn", turn}});
             if (method == "turn/completed") {
                 const auto turn_id = turn.value("id").toString();
                 const auto status = turn.value("status").toString();
@@ -719,7 +715,6 @@ private:
                 thread->items.remove(id);
                 thread->order.removeOne(id);
             }
-            thread->active_turn.clear();
             publish(thread_id, "reset", snapshot(thread_id));
             return;
         }

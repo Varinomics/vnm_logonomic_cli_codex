@@ -55,8 +55,9 @@ with `thread/start` is complete, although Codex stores it in pages too. Native r
 events remove the known reverted suffix and reset content/resource authority.
 An uncorrelated history replacement requires a fresh selection.
 
-Text input uses native `turn/start`, or `turn/steer` with the exact active turn
-precondition. Native local-image and local-audio inputs preserve host-selected
+Text input uses native `turn/start`. Codex gives it to a running turn or starts
+one. `turn/steer` would need the active turn, and a message sent while that ends
+would be refused. Native local-image and local-audio inputs preserve host-selected
 paths. Generic file input is unavailable because the inspected native
 `UserInput` union has no arbitrary-file variant. The provider does not replace
 or inject the TUI editor draft.
