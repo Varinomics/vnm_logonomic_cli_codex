@@ -444,7 +444,7 @@ private:
         if (id.isEmpty()) { fail("native_item_invalid"); return; }
         if (native.value("type") == "turnError" && key_refused(native.value("error").toObject())) {
             // Nobody can sign in to a confined program or give it another key.
-            channel->set_input_available(false, addon::reason::k_sign_in_required);
+            m_input_refusal = addon::reason::k_sign_in_required;
             return;
         }
         auto projected = project(envelope);
@@ -551,6 +551,11 @@ private:
         if (!channel->replace_requests(std::move(requests))) fail("native_requests_invalid");
     }
 
+    void publish_input()
+    {
+        channel->set_input_available(m_input_refusal.empty(), m_input_refusal);
+    }
+
     void set_working(const QJsonObject& value)
     {
         if (reports_activity) channel->set_working(value.value("working").toBool());
@@ -565,8 +570,8 @@ private:
         const auto thread = snapshot.value("thread").toObject();
         m_title = thread.value("name").toString(thread.value("preview").toString());
         m_available = true;
+        m_input_refusal.clear();
         channel->set_features(native_features());
-        channel->set_input_available(true);
         set_working(snapshot);
         // The snapshot is all that the view gets of what was before.
         channel->set_history_state(true, snapshot.value("wholeHistory").toBool() ?
@@ -579,6 +584,12 @@ private:
         }
         publish();
         publish_requests();
+        // An observer can wake in between. It learns that it can send and that it
+        // has everything only when that is so. The snapshot is all that the view
+        // gets of what was before.
+        publish_input();
+        channel->set_history_state(true, snapshot.value("wholeHistory").toBool() ?
+            addon::Session_chat_history_coverage::COMPLETE : addon::Session_chat_history_coverage::RETAINED_WINDOW);
     }
 
     void event(const QJsonObject& message)
@@ -611,8 +622,9 @@ private:
             }
             // The conversation stays readable until its program is gone, so that
             // the host can learn the reason.
-            m_available = false;
-            channel->set_input_available(false, addon::reason::k_tool_confinement_violated);
+            m_available     = false;
+            m_input_refusal = addon::reason::k_tool_confinement_violated;
+            publish_input();
             std::fprintf(stderr, "Codex was ended because it used another tool than those of the host: %s\n",
                 qUtf8Printable(value.value("tool").toString()));
             return;
@@ -620,7 +632,7 @@ private:
         if (!m_available) return;
         if (method == "reset") reset(value);
         else
-        if (method == "item") { upsert(value); publish(); }
+        if (method == "item") { upsert(value); publish(); publish_input(); }
         else
         if (method == "turn") set_working(value);
         else
@@ -941,6 +953,7 @@ private:
     std::mutex m_mutex;
     bool m_available = false;
     bool m_bootstrap_failed = false;
+    std::string m_input_refusal;   // why the conversation takes no message; empty while it does
     std::uint64_t m_generation = 0;
     std::uint64_t m_request_revision = 0;
     QString m_title;
