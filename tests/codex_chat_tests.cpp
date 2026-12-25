@@ -635,6 +635,14 @@ int main(int argc, char** argv)
         const auto html = addon::decode_session_chat_read_resource_result(invoke(provider, "read_resource",
             addon::encode_session_chat_read_resource_request({view.stream, widget.resource.id, widget.resource.version, 0, 32768})), nullptr);
         require(html && html->available && html->bytes.find("Calendar") != std::string::npos, "native app resource lost opaque read authority");
+        View second{std::string(32, '7'), {}, {}, {}, {}, {}};
+        const auto second_opened = addon::decode_session_chat_open_result(invoke(provider, "open",
+            addon::encode_session_chat_open_request({target, second.stream, k_first, true})), nullptr);
+        require(second_opened && second_opened->available, "a second view of the conversation did not open");
+        while (!second.widget()) second.observe(provider);
+        require(second.widget()->widget->resource.version == widget.resource.version,
+            "the same content has another version in another view");
+        invoke(provider, "close", addon::encode_session_chat_close_request({second.stream}));
         addon::Session_chat_app_action_request action;
         action.stream_id = view.stream; action.operation_id = std::string(32, 'c');
         action.message_id = widget_record.message_id; action.record_id = widget_record.id;

@@ -242,7 +242,8 @@ private:
         const auto key = identifier("resource:", mime.toUtf8() + '\0' + bytes);
         const auto found = m_resources.find(key);
         if (found != m_resources.end()) return found->second;
-        addon::Session_chat_resource reference{addon::random_nonce_hex(), addon::random_nonce_hex(),
+        // The same content has the same version in every view.
+        addon::Session_chat_resource reference{addon::random_nonce_hex(), key,
             mime.toStdString(), static_cast<std::uint64_t>(bytes.size())};
         if (!channel->add_resource(reference, std::string(bytes.constData(), bytes.size()))) {
             fail("native_resource_capacity");
