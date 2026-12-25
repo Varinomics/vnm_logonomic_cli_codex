@@ -439,6 +439,7 @@ public:
         const auto opened = addon::decode_session_chat_open_result(invoke(provider, "open",
             addon::encode_session_chat_open_request({m_target, view.stream, m_conversation})), nullptr);
         require(opened && opened->available, "the confined conversation did not open");
+        view.input_reason = opened->input_reason;
         return view;
     }
 
@@ -500,9 +501,10 @@ void verify_failed_answers(const std::string& program, const std::filesystem::pa
     codex.submit(view, "Fail for the key");
     while (view.input_reason.empty()) view.observe(codex.provider);
     auto later = codex.open('8');
-    while (!later.history_complete) later.observe(codex.provider);
     require(view.input_reason == addon::reason::k_sign_in_required && later.input_reason == view.input_reason,
         "a view that opens after the key was refused takes messages");
+    while (!later.history_complete) later.observe(codex.provider);
+    require(later.input_reason == view.input_reason, "a view forgets that the key was refused");
 }
 
 void verify_confined_conversations(const std::string& program, const std::filesystem::path& root)

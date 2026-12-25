@@ -219,8 +219,8 @@ public:
     {
         std::lock_guard guard(m_mutex);
         return {m_available, m_available ? "" : "native_stream_unavailable", channel->stream_id(),
-            conversation_id, bounded_label(m_title), native_features(), m_available,
-            m_available ? "" : "native_stream_unavailable"};
+            conversation_id, bounded_label(m_title), native_features(), m_available && m_input_refusal.empty(),
+            m_available ? m_input_refusal : "native_stream_unavailable"};
     }
 
     void close()
@@ -573,9 +573,6 @@ private:
         m_input_refusal.clear();
         channel->set_features(native_features());
         set_working(snapshot);
-        // The snapshot is all that the view gets of what was before.
-        channel->set_history_state(true, snapshot.value("wholeHistory").toBool() ?
-            addon::Session_chat_history_coverage::COMPLETE : addon::Session_chat_history_coverage::RETAINED_WINDOW);
         for (const auto& item : snapshot.value("items").toArray()) upsert(item.toObject());
         for (const auto& value : snapshot.value("pending").toArray()) {
             auto entry = project_request(value.toObject(), ++m_request_revision);
