@@ -2,8 +2,10 @@
 #include <logonomic_cli_addon/package_source.h>
 
 #include "codex_current_account_fixture.h"
+#ifdef CODEX_FAKE_CLI_HAS_CHAT
 #include "codex_chat_native_fixture.h"
 #include "codex_confined_fixture.h"
+#endif
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -150,8 +152,10 @@ std::vector<std::string> received_arguments([[maybe_unused]] int argc, [[maybe_u
 
 int main(int argc, char** argv)
 {
+#ifdef CODEX_FAKE_CLI_HAS_CHAT
     if (const auto result = codex_confined_fixture(argc, argv)) return *result;
     if (const auto result = codex_chat_native_fixture(argc, argv)) return *result;
+#endif
     if (const char* receipt = std::getenv("CODEX_FIXTURE_RECEIPT")) {
         Json arguments = Json::array();
         for (const auto& argument : received_arguments(argc, argv)) {
