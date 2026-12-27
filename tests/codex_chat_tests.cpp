@@ -255,18 +255,36 @@ void verify_response_lifetime(const QString& executable, const QStringList& argu
     }
 }
 
+// Ends when the test does, whatever comes of that.
+class Relay
+{
+public:
+    QProcess process;
+
+    Relay(const QString& executable, const QStringList& arguments, QProcessEnvironment environment,
+        const QString& directory, const QString& log)
+    {
+        environment.insert("CODEX_FIXTURE_RICH_LOG", directory + '/' + log);
+        process.setProcessEnvironment(environment);
+        process.setWorkingDirectory(directory);
+        process.start(executable, arguments);
+        require(process.waitForStarted(5000), "the relay did not start");
+        terminal_line(process, QByteArray("ready:") + k_first);
+    }
+
+    ~Relay()
+    {
+        process.kill();
+        process.waitForFinished(2000);
+    }
+};
+
 // Of a long conversation Codex gives the end. The view has all it will get then.
 void verify_partial_history(const QString& executable, const QStringList& arguments,
-    QProcessEnvironment environment, const addon::Session_chat_target& target, const QString& directory)
+    const QProcessEnvironment& environment, const addon::Session_chat_target& target, const QString& directory)
 {
-    QProcess relay;
-    struct Stop { QProcess& relay; ~Stop() { relay.kill(); relay.waitForFinished(2000); } } stop{relay};
-    environment.insert("CODEX_FIXTURE_RICH_LOG", directory + "/native-resumed.jsonl");
-    relay.setProcessEnvironment(environment);
-    relay.setWorkingDirectory(directory);
-    relay.start(executable, arguments);
-    require(relay.waitForStarted(5000), "the relay of a resumed conversation did not start");
-    terminal_line(relay, QByteArray("ready:") + k_first);
+    Relay started(executable, arguments, environment, directory, "native-resumed.jsonl");
+    auto& relay = started.process;
     relay.write("resume\n");
     terminal_line(relay, QByteArray("ready:") + k_second);
     codex::Chat_provider provider;
@@ -286,7 +304,8 @@ addon::Prepare_request confined_request(
     const std::string& program, const std::filesystem::path& root, const char* what_is_different)
 {
     const auto profile = root / "profile";
-    for (const auto* name : {"profile", "work", "program", "conversation"}) {
+    std::filesystem::remove_all(root / "run");
+    for (const auto* name : {"profile", "work", "program", "run"}) {
         std::filesystem::create_directories(root / name);
     }
     std::ofstream(profile / "config.toml") <<
@@ -313,6 +332,7 @@ addon::Prepare_request confined_request(
     auto& confinement = request.tool_confinement.emplace();
     confinement.private_directory      = addon::path_to_utf8(root / "program");
     confinement.conversation_directory = addon::path_to_utf8(root / "conversation");
+    confinement.run_directory          = addon::path_to_utf8(root / "run");
     confinement.server = {"workshop", {program, "--fixture-host-server"}, {"find_parts", "propose-order"}};
     return request;
 }
@@ -375,6 +395,10 @@ void verify_confined_preparation(const std::string& program, const std::filesyst
     changed = request;
     changed.launch_environment->effective_environment.set("CODEX_HOME", Json(addon::path_to_utf8(root / "nobody")));
     require(refusal(changed) == addon::reason::k_sign_in_required, "without a profile nobody has signed in");
+    changed = request;
+    changed.tool_confinement->continue_conversation = true;
+    require(refusal(changed) == addon::reason::k_conversation_unavailable,
+        "a conversation that is not there was replaced by a new one");
 }
 
 // A confined Codex and its conversation, if there is one.
@@ -386,10 +410,9 @@ public:
     // Why there is no conversation.
     std::string          refusal;
 
-    Confined_codex(const std::string& program, const std::filesystem::path& root, const char* what_is_different)
+    explicit Confined_codex(const addon::Prepare_request& request)
     {
-        const auto request = confined_request(program, root, what_is_different);
-        const auto patch   = confined_patch(request);
+        const auto patch = confined_patch(request);
         require(patch.tool_confinement->enforced, "the confined launch was not prepared");
         QProcessEnvironment environment;
         for (const auto& [name, value] : request.launch_environment->effective_environment.as_object()) {
@@ -437,23 +460,36 @@ public:
     {
         View view{.stream = std::string(32, stream)};
         const auto opened = addon::decode_session_chat_open_result(invoke(provider, "open",
-            addon::encode_session_chat_open_request({m_target, view.stream, m_conversation})), nullptr);
+            addon::encode_session_chat_open_request({m_target, view.stream, m_conversation, true})), nullptr);
         require(opened && opened->available, "the confined conversation did not open");
         view.input_reason = opened->input_reason;
         return view;
     }
 
-    void submit(const View& view, const std::string& message)
+    void submit(const View& view, const std::string& message, const std::string& note = {},
+        const std::string& picture = {})
     {
-        const addon::Session_chat_submit_request submit{view.stream, std::string(32, '1'),
-            {{addon::Session_chat_input_kind::TEXT, message, {}, {}}}, {}};
+        addon::Session_chat_submit_request submit{view.stream, next_operation(),
+            {{addon::Session_chat_input_kind::TEXT, message, {}, {}}}, note};
+        if (!picture.empty()) {
+            submit.inputs.push_back({addon::Session_chat_input_kind::IMAGE, {}, picture, "image/png"});
+        }
         require(mutation(provider, "submit", addon::encode_session_chat_submit_request(submit)).disposition ==
             addon::Session_chat_disposition::ACCEPTED, "the confined conversation took no message");
     }
 
+    addon::Session_chat_mutation_result interrupt(const View& view)
+    {
+        return mutation(provider, "interrupt",
+            addon::encode_session_chat_interrupt_request({view.stream, next_operation()}));
+    }
+
 private:
+    std::string next_operation() { return std::string(31, '1') + std::to_string(++m_operations); }
+
     addon::Session_chat_target m_target;
     std::string                m_conversation;
+    int                        m_operations = 0;
 };
 
 bool shows(const View& view, const char* role, const std::string& text)
@@ -462,15 +498,84 @@ bool shows(const View& view, const char* role, const std::string& text)
         [&](const auto& record) { return record.role == role && record.text == text; });
 }
 
+// A conversation may have 8 MiB of text and 64 MiB of attachments. Pictures are
+// attachments, however many they are and whoever gave them, and count once.
+void verify_pictures(const QString& executable, const QStringList& arguments,
+    const QProcessEnvironment& environment, const addon::Session_chat_target& target, const QString& directory)
+{
+    const Relay relay(executable, arguments, environment, directory, "native-pictures.jsonl");
+    codex::Chat_provider provider;
+    const auto open = [&](char stream) {
+        View view{.stream = std::string(32, stream)};
+        const auto opened = addon::decode_session_chat_open_result(invoke(provider, "open",
+            addon::encode_session_chat_open_request({target, view.stream, k_first})), nullptr);
+        require(opened && opened->available, "a conversation with pictures did not open");
+        return view;
+    };
+    const auto pictures = [](const View& view, std::uint64_t bytes) {
+        return std::ranges::count_if(view.records, [&](const auto& record) {
+            return
+                record.kind == addon::Session_chat_record_kind::IMAGE &&
+                record.resource                                       &&
+                record.resource->byte_length == bytes;
+        });
+    };
+    const auto shows_pictures = [&](const View& view) {
+        return pictures(view, 1024 * 1024) == 50 && pictures(view, 64) == 300;
+    };
+    auto view = open('4');
+    const addon::Session_chat_submit_request submit{view.stream, std::string(32, '5'),
+        {{addon::Session_chat_input_kind::TEXT, "Show the pictures", {}, {}}}};
+    require(mutation(provider, "submit", addon::encode_session_chat_submit_request(submit)).disposition ==
+        addon::Session_chat_disposition::ACCEPTED, "the conversation took no message");
+    while (!shows(view, "assistant", "These are the pictures.")) view.observe(provider);
+    require(shows_pictures(view), "pictures of the conversation are missing");
+    auto later = open('6');
+    while (!later.history_complete) later.observe(provider);
+    require(shows_pictures(later) && shows(later, "assistant", "These are the pictures."),
+        "a view that opens later misses pictures of the conversation");
+
+    // The host deletes its copies of attached files when Codex has them.
+    const auto file_of = [&](const char* name, const char* contents) {
+        const auto path = directory + '/' + QString::fromUtf8(name);
+        QFile file(path);
+        require(file.open(QIODevice::WriteOnly) && file.write(contents) > 0, "the file was not written");
+        return path;
+    };
+    const auto plan = file_of("shelf plan, floor 2; W\xc3\xa4nde 100%.png", "a plan");
+    const auto note = file_of("note.mp3", "a note");
+    const addon::Session_chat_submit_request files{view.stream, std::string(32, '7'),
+        {{addon::Session_chat_input_kind::TEXT, "Look at these files", {}, {}},
+            {addon::Session_chat_input_kind::IMAGE, {}, plan.toStdString(), "image/png"},
+            {addon::Session_chat_input_kind::AUDIO, {}, note.toStdString(), "audio/mpeg"}}};
+    require(mutation(provider, "submit", addon::encode_session_chat_submit_request(files)).disposition ==
+        addon::Session_chat_disposition::ACCEPTED, "the conversation took no files");
+    require(QFile::remove(plan) && QFile::remove(note), "Codex still has a file of the host");
+    const auto shows_file = [](const View& view, const char* name, const char* type) {
+        return std::ranges::any_of(view.records, [&](const auto& record) {
+            return record.role == "user" && record.label == name && record.resource && record.resource->mime_type == type;
+        });
+    };
+    const auto shows_files = [&](const View& view) {
+        return
+            shows_file(view, "shelf plan, floor 2; W\xc3\xa4nde 100%.png", "image/png") &&
+            shows_file(view, "note.mp3", "audio/mpeg");
+    };
+    while (!shows_files(view)) view.observe(provider);
+    auto last = open('8');
+    while (!last.history_complete) last.observe(provider);
+    require(shows_files(last), "a view that opens later misses attached files");
+}
+
 // One conversation, in which the message makes the model do something. Returns
 // why it takes no more input; then there is no answer of the model.
-std::string confined_conversation(const std::string& program, const std::filesystem::path& root,
-    const char* what_is_different, const std::string& message, const std::string& expected_answer)
+std::string confined_conversation(const addon::Prepare_request& request, const std::string& message,
+    const std::string& expected_answer, const std::string& note = {}, const std::string& picture = {})
 {
-    Confined_codex codex(program, root, what_is_different);
+    Confined_codex codex(request);
     if (!codex.begins()) return codex.refusal;
     auto view = codex.open('9');
-    codex.submit(view, message);
+    codex.submit(view, message, note, picture);
     while (view.input_reason.empty() && (expected_answer.empty() || !shows(view, "assistant", expected_answer))) {
         view.observe(codex.provider);
     }
@@ -485,7 +590,7 @@ std::string confined_conversation(const std::string& program, const std::filesys
 void verify_failed_answers(const std::string& program, const std::filesystem::path& root)
 {
     {
-        Confined_codex codex(program, root, "nothing");
+        Confined_codex codex(confined_request(program, root, "nothing"));
         require(codex.begins(), "the confined conversation did not begin");
         auto view = codex.open('9');
         codex.submit(view, "Fail");
@@ -495,7 +600,7 @@ void verify_failed_answers(const std::string& program, const std::filesystem::pa
         require(shows(later, "system", "The model is not there.") && later.input_reason.empty(),
             "a view that opens after an answer failed does not say so");
     }
-    Confined_codex codex(program, root, "nothing");
+    Confined_codex codex(confined_request(program, root, "nothing"));
     require(codex.begins(), "the confined conversation did not begin");
     auto view = codex.open('9');
     codex.submit(view, "Fail for the key");
@@ -507,19 +612,112 @@ void verify_failed_answers(const std::string& program, const std::filesystem::pa
     require(later.input_reason == view.input_reason, "a view forgets that the key was refused");
 }
 
+// What a tool of the host has begun is finished, and the model knows of it. What
+// it had not begun does not happen any more.
+void verify_ended_answers(const std::string& program, const std::filesystem::path& root)
+{
+    std::filesystem::remove_all(root / "conversation");
+    auto request = confined_request(program, root, "nothing");
+    const auto call = [](const View& view, const std::string& tool) {
+        return std::ranges::find_if(view.records, [&](const auto& record) {
+            return record.kind == addon::Session_chat_record_kind::TOOL_CALL && record.label == tool;
+        });
+    };
+    {
+        Confined_codex codex(request);
+        require(codex.begins(), "the confined conversation did not begin");
+        auto view = codex.open('9');
+        const auto idle = codex.interrupt(view);
+        require(idle.disposition == addon::Session_chat_disposition::UNAVAILABLE && idle.reason == "native_turn_idle",
+            "an answer was ended that nobody gives");
+        codex.submit(view, "Use two tools of the host");
+        while (call(view, "find_parts") == view.records.end()) view.observe(codex.provider);
+        require(view.working == true, "Codex does not work while a tool of the host does");
+        for (int times = 0; times < 2; ++times) {
+            require(codex.interrupt(view).disposition == addon::Session_chat_disposition::ACCEPTED,
+                "Codex does not end the answer");
+        }
+        codex.submit(view, "And order one");
+        while (view.working == true) view.observe(codex.provider);
+        const auto first  = call(view, "find_parts");
+        const auto second = call(view, "propose-order");
+        require(first->state == addon::Session_chat_record_state::COMPLETED,
+            "a call that had begun was not finished before the answer ended");
+        require(second != view.records.end() && second->state == addon::Session_chat_record_state::CANCELLED,
+            "a call that came after the end of the answer does not show that");
+        require(!shows(view, "user", "And order one") && view.input_reason.empty(),
+            "the conversation does not go on after an answer that was ended");
+        codex.submit(view, "Thank you");
+        while (!shows(view, "assistant", "You are welcome.")) view.observe(codex.provider);
+        require(codex.interrupt(view).disposition == addon::Session_chat_disposition::UNAVAILABLE,
+            "an answer that is complete was ended");
+    }
+    request = confined_request(program, root, "nothing");
+    request.tool_confinement->continue_conversation = true;
+    // Oracle: the items of the Responses API. The message that Codex dropped is not among them.
+    const auto text = [](const char* type, const char* value) {
+        return QJsonArray{QJsonObject{{"type", type}, {"text", value}}};
+    };
+    const auto called = [](const char* id, const char* tool) {
+        return QJsonObject{{"type", "function_call"}, {"call_id", id}, {"name", tool},
+            {"arguments", R"({"part":"brake disc"})"}};
+    };
+    const auto question = [&](const char* value) {
+        return QJsonObject{{"type", "message"}, {"role", "user"}, {"content", text("input_text", value)}};
+    };
+    const QJsonArray earlier{
+        question("Use two tools of the host"), called("call-1", "find_parts"),
+        QJsonObject{{"type", "function_call_output"}, {"call_id", "call-1"},
+            {"output", text("input_text", "find_parts: brake disc is on shelf 7")}},
+        called("call-2", "propose-order"),
+        QJsonObject{{"type", "function_call_output"}, {"call_id", "call-2"},
+            {"output", text("input_text", "The answer was ended before this call. Nothing was done.")}},
+        question("Thank you"),
+        QJsonObject{{"type", "message"}, {"role", "assistant"}, {"phase", "final_answer"},
+            {"content", text("output_text", "You are welcome.")}}};
+    require(confined_conversation(request, "Repeat what was said",
+        QJsonDocument(earlier).toJson(QJsonDocument::Compact).toStdString()).empty(),
+        "a later launch does not know what was said and done around the ended answer");
+}
+
 void verify_confined_conversations(const std::string& program, const std::filesystem::path& root)
 {
-    require(confined_conversation(program, root, "nothing", "Use a tool of the host",
-            "find_parts: brake disc is on shelf 7").empty(),
+    const std::string answer = "find_parts: brake disc is on shelf 7";
+    const auto picture = root / "shelf plan.png";
+    std::ofstream(picture, std::ios::binary) << "a plan";
+    require(confined_conversation(confined_request(program, root, "nothing"), "Use a tool of the host", answer,
+        "The bicycle on the stand is a Kestrel.", addon::path_to_utf8(picture)).empty(),
         "a tool of the host ended the conversation");
+    std::filesystem::remove(picture);
+    auto later = confined_request(program, root, "nothing");
+    later.tool_confinement->continue_conversation = true;
+    // Oracle: the items of the Responses API, which thread/inject_items takes.
+    const auto text = [](const char* type, const std::string& value) {
+        return QJsonArray{QJsonObject{{"type", type}, {"text", QString::fromStdString(value)}}};
+    };
+    auto question = text("input_text", "Use a tool of the host");
+    question.push_back(QJsonObject{{"type", "input_image"}, {"image_url", "data:image/png;base64,YSBwbGFu"}});
+    const QJsonArray earlier{
+        QJsonObject{{"type", "message"}, {"role", "developer"},
+            {"content", text("input_text", "The bicycle on the stand is a Kestrel.")}},
+        QJsonObject{{"type", "message"}, {"role", "user"}, {"content", question}},
+        QJsonObject{{"type", "function_call"}, {"call_id", "call-1"}, {"name", "find_parts"},
+            {"arguments", R"({"part":"brake disc"})"}},
+        QJsonObject{{"type", "function_call_output"}, {"call_id", "call-1"}, {"output", text("input_text", answer)}},
+        QJsonObject{{"type", "message"}, {"role", "assistant"}, {"phase", "final_answer"},
+            {"content", text("output_text", answer)}}};
+    require(confined_conversation(later, "Repeat what was said",
+        QJsonDocument(earlier).toJson(QJsonDocument::Compact).toStdString()).empty(),
+        "a later launch goes on without what was said before");
     for (const auto* message : {"Call another tool", "Run a command", "Ask for a command"}) {
-        if (confined_conversation(program, root, "nothing", message, {}) !=
+        if (confined_conversation(confined_request(program, root, "nothing"), message, {}) !=
             addon::reason::k_tool_confinement_violated)
         {
             throw std::runtime_error(std::string("the conversation went on after: ") + message);
         }
     }
-    require(confined_conversation(program, root, "signed-out", "Hello", {}) == addon::reason::k_sign_in_required,
+    require(confined_conversation(confined_request(program, root, "signed-out"), "Hello", {}) ==
+        addon::reason::k_sign_in_required,
         "nobody has signed in, and the conversation does not say so");
 }
 
@@ -708,6 +906,10 @@ int main(int argc, char** argv)
         require(mutation(provider, "submit", refused_input).disposition == addon::Session_chat_disposition::REJECTED &&
             mutation(provider, "submit", refused_input).disposition == addon::Session_chat_disposition::REJECTED,
             "definitive native rejection was not retained separately from uncertain dispatch");
+        submit.operation_id = std::string(32, '9'); submit.inputs.front().text.assign(2 * 1024 * 1024, 'x');
+        const auto overlong = mutation(provider, "submit", addon::encode_session_chat_submit_request(submit));
+        require(overlong.disposition == addon::Session_chat_disposition::REJECTED &&
+            overlong.reason == addon::reason::k_payload_too_large, "Codex's refusal of a too long message lost its reason");
 
         relay.write("switch\n"); relay.waitForBytesWritten(1000);
         terminal_line(relay, QByteArray("ready:") + k_second);
@@ -754,7 +956,10 @@ int main(int argc, char** argv)
         verify_confined_preparation(argv[2], confined);
         verify_confined_conversations(argv[2], confined);
         verify_failed_answers(argv[2], confined);
+        verify_ended_answers(argv[2], confined);
         verify_partial_history(QString::fromStdString(addon::path_to_utf8(helper)), arguments,
+            native_environment, target, root.path());
+        verify_pictures(QString::fromStdString(addon::path_to_utf8(helper)), arguments,
             native_environment, target, root.path());
         for (const auto* scenario : {"withdraw", "account", "projection", "capacity", "revert", "close", "runtime"}) {
             verify_response_lifetime(QString::fromStdString(addon::path_to_utf8(helper)), arguments,

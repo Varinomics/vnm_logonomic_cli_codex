@@ -1,5 +1,5 @@
 {
   "capability_id": "tool-confinement",
-  "version": 1,
+  "version": 2,
   "payload": {}
 }

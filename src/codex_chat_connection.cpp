@@ -176,12 +176,15 @@ struct Chat_connection::Impl
             if (message.value("result").isObject()) callback({message.value("result").toObject(), {}, true});
             else {
                 const auto error = message.value("error").toObject();
-                const auto reason = error.value("message").toString("native_reply_invalid");
+                auto reason = error.value("message").toString("native_reply_invalid");
                 // A relay reports uncertainty after a response was dispatched
                 // without a native acknowledgement. It is not a rejection.
                 // A malformed reply likewise cannot prove non-acceptance.
                 const bool rejected = error.value("code").isDouble() && error.value("message").isString() &&
                     reason != "native_dispatch_uncertain";
+                // Codex takes a message of so many characters, and names a longer one.
+                if (error.value("data").toObject().value("input_error_code") == "input_too_large")
+                    reason = addon::reason::k_payload_too_large;
                 callback({{}, reason.toStdString(), true, rejected});
             }
         });
@@ -213,8 +216,18 @@ struct Chat_connection::Impl
                 peer = socket;
             }
             if (!peer || peer->state() != QAbstractSocket::ConnectedState) return;
-            peer->sendTextMessage(QString::fromUtf8(QJsonDocument(QJsonObject{
-                {"id", id}, {"method", method}, {"params", parameters}}).toJson(QJsonDocument::Compact)));
+            const auto frame = QJsonDocument(QJsonObject{
+                {"id", id}, {"method", method}, {"params", parameters}}).toJson(QJsonDocument::Compact);
+            if (static_cast<std::size_t>(frame.size()) > k_chat_native_frame_bytes) {
+                Reply_handler callback;
+                {
+                    std::lock_guard guard(mutex);
+                    callback = std::move(pending.extract(id).mapped());
+                }
+                callback({{}, addon::reason::k_payload_too_large, false, true});
+                return;
+            }
+            peer->sendTextMessage(QString::fromUtf8(frame));
         }, Qt::QueuedConnection);
     }
 };

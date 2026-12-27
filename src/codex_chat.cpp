@@ -76,6 +76,9 @@ Mutation rejected(const char* reason)
 Mutation outcome(const chat_native_reply_t& reply, const std::string& receipt)
 {
     if (reply.result) return {Disposition::ACCEPTED, {}, receipt, addon::Json_value::object(), {}};
+    if (reply.rejected && reply.reason == addon::reason::k_payload_too_large) {
+        return {Disposition::REJECTED, reply.reason, {}, addon::Json_value::object(), {}};
+    }
     return {reply.rejected ? Disposition::REJECTED : reply.dispatched ? Disposition::UNCERTAIN : Disposition::UNAVAILABLE,
         reply.rejected ? "native_request_rejected" : reply.dispatched ? "native_dispatch_uncertain" : "native_transport_unavailable",
         {}, addon::Json_value::object(), {}};
@@ -194,6 +197,10 @@ public:
                 [weak](auto& context, const auto& request) {
                     const auto stream = weak.lock();
                     return stream ? stream->app_action(context, request) : unavailable();
+                },
+                [weak](auto& context, const auto& request) {
+                    const auto stream = weak.lock();
+                    return stream ? stream->interrupt(context, request) : unavailable();
                 }});
         channel->set_features(native_features());
         connection = std::make_unique<Chat_connection>(target.binding, [weak](const auto& event) {
@@ -303,7 +310,9 @@ private:
     {
         const auto type = content.value("type").toString();
         if (type == "localImage" || type == "localAudio" || content.contains("path")) {
-            record.resource = local_resource(content.value("path").toString());
+            const auto path = content.value("path").toString();
+            record.label    = bounded_label(QFileInfo(path).fileName());
+            record.resource = local_resource(path);
         }
         else
         if (content.value("data").isString()) {
@@ -312,13 +321,11 @@ private:
             if (decoded) record.resource = resource(decoded.decoded, content.value("mimeType").toString("application/octet-stream"));
         }
         else
-        if (content.value("url").toString().startsWith("data:")) {
-            const auto url = content.value("url").toString();
-            const auto comma = url.indexOf(',');
-            if (comma > 5 && url.left(comma).endsWith(";base64")) {
-                const auto decoded = QByteArray::fromBase64Encoding(url.mid(comma + 1).toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
-                if (decoded) record.resource = resource(decoded.decoded, url.mid(5, comma - 12));
-            }
+        if (const auto media = chat_native_media(content.value("url").toString())) {
+            const auto decoded = QByteArray::fromBase64Encoding(media->base64.toLatin1(),
+                QByteArray::AbortOnBase64DecodingErrors);
+            record.label = bounded_label(media->name);
+            if (decoded) record.resource = resource(decoded.decoded, media->type);
         }
         auto detail = content;
         detail.remove("data");
@@ -380,6 +387,7 @@ private:
             auto record = make("image", Kind::IMAGE);
             auto content = native;
             if (type == "imageGeneration") {
+                content.remove("result");
                 if (native.value("savedPath").isString()) content.insert("path", native.value("savedPath"));
                 else { content.insert("data", native.value("result")); content.insert("mimeType", "image/png"); }
             }
@@ -405,8 +413,11 @@ private:
             if (!result.isEmpty() || native.contains("output") || native.value("contentItems").isArray()) {
                 auto output = make("result", Kind::TOOL_RESULT);
                 output.tool_call_id = native.value("id").toString().toStdString();
+                // The pictures and the sound of a result follow as blocks of their own.
+                auto text = native;
+                take_chat_native_media(text);
                 data(output, result.isEmpty() ? QJsonObject{{"output", native.value("output")},
-                    {"content", native.value("contentItems")}} : result);
+                    {"content", native.value("contentItems")}} : text.value("result").toObject());
                 records.push_back(std::move(output));
                 int index = 0;
                 for (const auto& value : result.value("content").toArray()) {
@@ -595,7 +606,7 @@ private:
         if (channel->closed()) return;
         if (!opened) {
             m_queued_bytes += QJsonDocument(message).toJson(QJsonDocument::Compact).size();
-            if (m_queued.size() >= 4096 || m_queued_bytes > static_cast<qsizetype>(k_chat_native_state_bytes)) {
+            if (m_queued.size() >= 4096 || m_queued_bytes > static_cast<qsizetype>(k_chat_native_frame_bytes)) {
                 m_bootstrap_failed = true;
                 fail("native_bootstrap_capacity");
                 return;
@@ -681,9 +692,20 @@ private:
             }
             else
             if (part.kind == addon::Session_chat_input_kind::IMAGE || part.kind == addon::Session_chat_input_kind::AUDIO) {
-                const auto path = QString::fromStdString(part.path);
-                if (!QFileInfo(path).isAbsolute() || !QFileInfo(path).isFile()) return rejected("native_input_file_unavailable");
-                input.push_back(QJsonObject{{"type", part.kind == addon::Session_chat_input_kind::IMAGE ? "localImage" : "localAudio"}, {"path", path}});
+                // Codex would keep the path. The host may delete the file after the answer.
+                QFile file(QString::fromStdString(part.path));
+                if (!QFileInfo(file).isAbsolute() || !file.open(QIODevice::ReadOnly)) {
+                    return rejected("native_input_file_unavailable");
+                }
+                if (file.size() / 3 * 4 > static_cast<qint64>(k_chat_native_frame_bytes)) {
+                    return rejected(addon::reason::k_payload_too_large);
+                }
+                const auto bytes = file.readAll();
+                if (file.error() != QFileDevice::NoError) return rejected("native_input_file_unavailable");
+                input.push_back(QJsonObject{
+                    {"type", part.kind == addon::Session_chat_input_kind::IMAGE ? "image" : "audio"},
+                    {"url", chat_native_media_url({QString::fromStdString(part.mime_type), QFileInfo(file).fileName(),
+                        QString::fromLatin1(bytes.toBase64())})}});
             }
             else return rejected("native_file_input_unsupported");
         }
@@ -765,6 +787,14 @@ private:
         if (reply.result)
             return {Disposition::UNCERTAIN, "native_reply_invalid", {}, addon::Json_value::object(), {}};
         return outcome(reply, {});
+    }
+
+    Mutation interrupt(addon::Invocation_context& context, const addon::Session_chat_interrupt_request& request)
+    {
+        const auto reply = connection->call(context, "interrupt",
+            {{"streamId", QString::fromStdString(channel->stream_id())}});
+        return reply.rejected && reply.reason == k_chat_native_idle ? unavailable(k_chat_native_idle)
+            : outcome(reply, request.operation_id);
     }
 
     QJsonObject catalog_parameters(const QJsonObject& origin) const
@@ -1118,6 +1148,14 @@ void Chat_provider::handle(addon::Invocation_context& context)
         const auto stream = m_impl->find(request->stream_id);
         context.succeed(addon::encode_session_chat_mutation_result(stream && stream->opened ?
             stream->channel->app_action(context, *request) : unavailable("session_chat_closed")));
+        return;
+    }
+    if (invocation.operation == addon::k_session_chat_interrupt_operation) {
+        const auto request = addon::decode_session_chat_interrupt_request(invocation.payload, &failure);
+        if (!request) { failed(); return; }
+        const auto stream = m_impl->find(request->stream_id);
+        context.succeed(addon::encode_session_chat_mutation_result(stream && stream->opened ?
+            stream->channel->interrupt(context, *request) : unavailable("session_chat_closed")));
         return;
     }
     if (invocation.operation == addon::k_session_chat_read_resource_operation) {

@@ -64,11 +64,11 @@ void write(const fs::path& file, const Json& content)
     std::ofstream output(file, std::ios::binary);
     output << addon::serialize_json(content);
     output.close();
-    if (!output) throw std::runtime_error("conversation_directory_unwritable");
+    if (!output) throw std::runtime_error("run_directory_unwritable");
 }
 
-// What Codex writes of a conversation, and a home for the time before it, in
-// which Codex finds nothing of the person's.
+// What Codex writes while it runs, and a home for the time before the
+// conversation, in which Codex finds nothing of the person's.
 struct directories_t
 {
     fs::path state;
@@ -76,13 +76,9 @@ struct directories_t
     fs::path empty_home;
 };
 
-directories_t make_directories(const fs::path& recorded)
+directories_t make_directories(const fs::path& run)
 {
-    directories_t result{recorded / "codex", recorded / "temporary", recorded / "home"};
-    for (const auto& directory : {result.temporary, result.empty_home}) {
-        std::error_code still_in_use;
-        fs::remove_all(directory, still_in_use);
-    }
+    directories_t result{run / "codex", run / "temporary", run / "home"};
     for (const auto& directory : {result.state, result.temporary, result.empty_home}) {
         fs::create_directories(directory);
     }
@@ -304,21 +300,27 @@ addon::Launch_patch prepare_confined_launch(const addon::Prepare_request& reques
     if (command.size() != 1 || addon::base_name(command.front()) != "codex") {
         return refused(request, addon::reason::k_tool_confinement_launcher_refused);
     }
+    // The relay writes down what is said, because Codex stores nothing.
+    const auto      record = addon::path_from_utf8(confinement.conversation_directory) / "conversation.jsonl";
+    std::error_code missing;
+    if (confinement.continue_conversation && !fs::is_regular_file(record, missing)) {
+        return refused(request, addon::reason::k_conversation_unavailable);
+    }
     // Such a conversation exists in the chat alone.
     const auto relay = chat_relay_path();
     if (!request.launch_environment || !request.session_chat || !relay) {
         return refused(request, unavailable);
     }
 
-    const auto      profile = configured_profile_directory(*request.launch_environment, native_home_fallback());
-    std::error_code missing;
+    const auto profile = configured_profile_directory(*request.launch_environment, native_home_fallback());
     if (!fs::is_directory(profile, missing)) {
         return refused(request, addon::reason::k_sign_in_required);
     }
 
     // Codex uses the person's profile, and renews the sign-in there as always,
     // but not before the conversation begins.
-    const auto directories = make_directories(addon::path_from_utf8(confinement.conversation_directory));
+    fs::create_directories(record.parent_path());
+    const auto directories = make_directories(addon::path_from_utf8(confinement.run_directory));
     auto       environment = addon::environment_pairs(request.launch_environment->effective_environment);
     for (const auto* name : {"CODEX_HOME", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}) {
         addon::set_environment(environment, name, addon::path_to_utf8(directories.empty_home));
@@ -348,9 +350,11 @@ addon::Launch_patch prepare_confined_launch(const addon::Prepare_request& reques
     }
     const auto conversation = directories.state / "conversation.json";
     write(conversation, object_of({
-        {"command", strings(server.command)},
-        {"tools",   strings(server.tools)},
-        {"thread",  thread},
+        {"command",   strings(server.command)},
+        {"tools",     strings(server.tools)},
+        {"thread",    thread},
+        {"record",    Json(addon::path_to_utf8(record))},
+        {"continues", Json(confinement.continue_conversation)},
     }));
     patch.session_chat = prepare_confined_chat_launch(*launch, settings, conversation);
     if (!patch.session_chat->available) {

@@ -71,6 +71,55 @@ void approval_request(const QString& id, const QString& thread_id)
         {"startedAtMs", 1}, {"command", "echo approved"}, {"availableDecisions", QJsonArray{"accept", "decline", "cancel"}}}}});
 }
 
+QString picture(int number, qsizetype bytes)
+{
+    auto content = QByteArray(bytes, 'p');
+    content.replace(0, 4, QByteArray::number(number).rightJustified(4, '0'));
+    return QString::fromLatin1(content.toBase64());
+}
+
+// 57 pictures of a mebibyte: of the person, of the model, of a server's tool and
+// of a tool of the host. Every one of the four is more than the 8 MiB that a
+// conversation may have as text. 300 small ones follow.
+void show_pictures(const QString& thread_id)
+{
+    constexpr qsizetype k_large = 1024 * 1024;
+    constexpr qsizetype k_small = 64;
+    int number = 0;
+    const auto show = [&](const QString& type, QJsonObject item) {
+        item.insert("id",   QStringLiteral("picture-%1-%2").arg(type).arg(number));
+        item.insert("type", type);
+        event("item/completed", {{"threadId", thread_id}, {"turnId", "turn-live"}, {"item", item}});
+    };
+    const auto tool_pictures = [&](int count, qsizetype bytes) {
+        QJsonArray content;
+        for (int index = 0; index < count; ++index) {
+            content.push_back(QJsonObject{{"type", "image"}, {"mimeType", "image/png"},
+                {"data", picture(number++, bytes)}});
+        }
+        show("mcpToolCall", {{"server", "camera"}, {"tool", "take_picture"}, {"status", "completed"},
+            {"arguments", QJsonObject{}}, {"result", QJsonObject{{"content", content}}}, {"error", QJsonValue::Null}});
+    };
+    QJsonArray attached, given;
+    for (int index = 0; index < 10; ++index) {
+        attached.push_back(QJsonObject{{"type", "image"},
+            {"url", "data:image/png;base64," + picture(number++, k_large)}});
+    }
+    for (int index = 0; index < 7; ++index) {
+        given.push_back(QJsonObject{{"type", "inputImage"},
+            {"imageUrl", "data:image/png;base64," + picture(number++, k_large)}});
+    }
+    show("userMessage",     {{"clientId", QJsonValue::Null}, {"content", attached}});
+    show("dynamicToolCall", {{"tool", "show_part"}, {"status", "completed"}, {"arguments", QJsonObject{}},
+        {"contentItems", given}, {"success", true}});
+    for (int index = 0; index < 10; ++index) {
+        show("imageGeneration", {{"status", "completed"}, {"result", picture(number++, k_large)}});
+    }
+    for (int index = 0; index < 30; ++index) tool_pictures(1, k_large);
+    tool_pictures(300, k_small);
+    show("agentMessage", {{"text", "These are the pictures."}, {"phase", "final_answer"}});
+}
+
 int backend()
 {
     int starts = 0;
@@ -126,6 +175,13 @@ int backend()
         const auto prompt = input.isEmpty() ? QString{} : input.first().toObject().value("text").toString();
         if (method == "turn/start" && prompt == "Reject") {
             output({{"id", id}, {"error", QJsonObject{{"code", -32602}, {"message", "fixture native input rejected"}}}});
+            continue;
+        }
+        if (method == "turn/start" && prompt.size() > 1024 * 1024) {
+            output({{"id", id}, {"error", QJsonObject{{"code", -32602},
+                {"message", "Input exceeds the maximum length of 1048576 characters."},
+                {"data", QJsonObject{{"input_error_code", "input_too_large"}, {"max_chars", 1024 * 1024},
+                    {"actual_chars", prompt.size()}}}}}});
             continue;
         }
         if (!ended.isEmpty() && method == "turn/start") {
@@ -190,6 +246,12 @@ int backend()
         output({{"id", id}, {"result", result}});
         if (method != "turn/start") continue;
         const auto thread_id = parameters.value("threadId").toString();
+        if (prompt == "Show the pictures") show_pictures(thread_id);
+        if (prompt == "Look at these files") {
+            // Codex shows a message as it was given it.
+            event("item/completed", {{"threadId", thread_id}, {"turnId", "turn-live"}, {"item", QJsonObject{
+                {"id", "message-files"}, {"type", "userMessage"}, {"clientId", QJsonValue::Null}, {"content", input}}}});
+        }
         if (prompt != "Question") continue;
         event("turn/started", {{"threadId", thread_id}, {"turn", result.value("turn")}});
         if (!scenario.isEmpty()) {

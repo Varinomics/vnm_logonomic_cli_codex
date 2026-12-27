@@ -90,11 +90,36 @@ void item_event(const char* method, const QJsonObject& item)
     output({{"method", method}, {"params", QJsonObject{{"threadId", k_thread}, {"turnId", k_turn}, {"item", item}}}});
 }
 
+void turn_event(const char* method, const char* status)
+{
+    output({{"method", method}, {"params", QJsonObject{{"threadId", k_thread}, {"turn", QJsonObject{
+        {"id", k_turn}, {"status", status}, {"items", QJsonArray{}}}}}}});
+}
+
 void end_turn(const QString& text)
 {
     item_event("item/completed", {{"id", "message-1"}, {"type", "agentMessage"}, {"text", text}, {"phase", "final_answer"}});
-    output({{"method", "turn/completed"}, {"params", QJsonObject{{"threadId", k_thread}, {"turn", QJsonObject{
-        {"id", k_turn}, {"status", "completed"}, {"items", QJsonArray{}}}}}}});
+    turn_event("turn/completed", "completed");
+}
+
+void begin_call(int request, const char* tool)
+{
+    const QJsonObject arguments{{"part", "brake disc"}};
+    const auto call = QStringLiteral("call-%1").arg(request);
+    item_event("item/started", {{"id", call}, {"type", "dynamicToolCall"}, {"namespace", QJsonValue::Null},
+        {"tool", tool}, {"arguments", arguments}, {"status", "inProgress"}});
+    output({{"id", request}, {"method", "item/tool/call"}, {"params", QJsonObject{{"threadId", k_thread},
+        {"turnId", k_turn}, {"callId", call}, {"namespace", QJsonValue::Null}, {"tool", tool},
+        {"arguments", arguments}}}});
+}
+
+void end_call(int request, const char* tool, const QJsonObject& result)
+{
+    const bool success = result.value("success").toBool();
+    item_event("item/completed", {{"id", QStringLiteral("call-%1").arg(request)}, {"type", "dynamicToolCall"},
+        {"namespace", QJsonValue::Null}, {"tool", tool}, {"arguments", QJsonObject{{"part", "brake disc"}}},
+        {"status", success ? "completed" : "failed"}, {"success", success},
+        {"contentItems", result.value("contentItems")}});
 }
 
 void fail_turn(const char* information, int status)
@@ -106,15 +131,18 @@ void fail_turn(const char* information, int status)
 }
 
 // The message names what the model does with it.
-void turn(const QString& message)
+void turn(const QString& message, const QJsonArray& earlier)
 {
+    if (message == "Repeat what was said") {
+        end_turn(QString::fromUtf8(QJsonDocument(earlier).toJson(QJsonDocument::Compact)));
+    }
+    else
     if (message == "Use a tool of the host") {
-        const QJsonObject arguments{{"part", "brake disc"}};
-        item_event("item/started", {{"id", "call-1"}, {"type", "dynamicToolCall"}, {"namespace", QJsonValue::Null},
-            {"tool", "find_parts"}, {"arguments", arguments}, {"status", "inProgress"}});
-        output({{"id", 7}, {"method", "item/tool/call"}, {"params", QJsonObject{{"threadId", k_thread},
-            {"turnId", k_turn}, {"callId", "call-1"}, {"namespace", QJsonValue::Null}, {"tool", "find_parts"},
-            {"arguments", arguments}}}});
+        begin_call(1, "find_parts");
+    }
+    else
+    if (message == "Thank you") {
+        end_turn("You are welcome.");
     }
     else
     if (message == "Call another tool") {
@@ -151,7 +179,12 @@ int confined_codex(const QStringList& arguments, const QString& scenario)
         const auto found = argument.indexOf(address);
         if (found >= 0) provider = argument.mid(found + address.size()).section('"', 0, 0);
     }
-    QJsonArray tools;
+    QJsonArray  tools;
+    QJsonArray  earlier;
+    // Of two calls the first is over only after the answer to the second.
+    bool        two_calls  = false;
+    bool        first_over = false;
+    QJsonObject first_result;
     for (std::string line; std::getline(std::cin, line);) {
         const auto message    = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
         const auto method     = message.value("method").toString();
@@ -176,19 +209,50 @@ int confined_codex(const QStringList& arguments, const QString& scenario)
             answer(message, result);
         }
         else
+        if (method == "thread/inject_items") {
+            earlier = parameters.value("items").toArray();
+            answer(message, {});
+        }
+        else
         if (method == "turn/start") {
             answer(message, {{"turn", QJsonObject{{"id", k_turn}, {"status", "inProgress"}, {"items", QJsonArray{}}}}});
-            if (provider.isEmpty()) {
-                turn(parameters.value("input").toArray().first().toObject().value("text").toString());
+            const auto text = parameters.value("input").toArray().first().toObject().value("text").toString();
+            if (!provider.isEmpty()) {
+                send_to_model(provider, scenario, tools);
+            }
+            else
+            if (text == "And order one") {
+                // Taken into the turn. It is no item until the model gets it.
+                begin_call(2, "propose-order");
             }
             else {
-                send_to_model(provider, scenario, tools);
+                turn_event("turn/started", "inProgress");
+                item_event("item/completed", {{"id", "question-1"}, {"type", "userMessage"},
+                    {"clientId", parameters.value("clientUserMessageId")}, {"content", parameters.value("input")}});
+                two_calls = text == "Use two tools of the host";
+                if (two_calls) begin_call(1, "find_parts");
+                else turn(text, earlier);
             }
         }
         else
-        if (method.isEmpty() && message.value("id") == 7) {
-            const auto result = message.value("result").toObject();
-            end_turn(result.value("contentItems").toArray().first().toObject().value("text").toString());
+        if (method == "turn/interrupt") {
+            if (first_over) turn_event("turn/completed", "interrupted");
+            else end_turn("The model does not know what the first tool has done.");
+            answer(message, {});
+        }
+        else
+        if (method.isEmpty() && message.value("id") == 1) {
+            first_result = message.value("result").toObject();
+            if (!two_calls) {
+                end_call(1, "find_parts", first_result);
+                end_turn(first_result.value("contentItems").toArray().first().toObject().value("text").toString());
+            }
+        }
+        else
+        if (method.isEmpty() && message.value("id") == 2) {
+            end_call(2, "propose-order", message.value("result").toObject());
+            first_over = true;
+            end_call(1, "find_parts", first_result);
         }
     }
     return 0;

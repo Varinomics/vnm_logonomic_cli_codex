@@ -46,6 +46,7 @@ reasoning, plans, command/file/tool activity, tool results and native media to
 typed ordered blocks. Markdown code fences, including Mermaid, stay intact for
 the shared renderer. Later native item updates increment block revisions; the
 shared channel sends bounded acknowledged changes and text append chunks.
+A confined conversation does not show that Codex has shortened its context.
 
 Native resume snapshots are captured in the same subscription ordering as
 subsequent events. A lazy TUI resume requests a bounded native full-item page.
@@ -57,8 +58,7 @@ An uncorrelated history replacement requires a fresh selection.
 
 Text input uses native `turn/start`. Codex gives it to a running turn or starts
 one. `turn/steer` would need the active turn, and a message sent while that ends
-would be refused. Native local-image and local-audio inputs preserve host-selected
-paths. Generic file input is unavailable because the inspected native
+would be refused. Generic file input is unavailable because the inspected native
 `UserInput` union has no arbitrary-file variant. The provider does not replace
 or inject the TUI editor draft.
 
@@ -67,7 +67,15 @@ it works. `session-chat-activity@1` does: `working` follows `turn/started` and
 `turn/completed`, and in a thread that was loaded with a running turn the status
 of its last turn.
 
-A note of `session-chat-note@1` goes with the turn as `additionalContext` of
+`session-chat-interrupt@1` ends the running turn with `turn/interrupt`. Codex
+answers that only when the turn is over, so the receipt does not wait for it. A
+confined conversation finishes the calls of the host's tools first that the relay
+has begun: the turn is interrupted when Codex has reported them complete, and
+with that has their results. A call that comes after the request is answered with
+the sentence that nothing was done, and shows as cancelled. Codex drops the
+messages that it had taken into the turn and not yet put into the conversation.
+
+A note of `session-chat-note@2` goes with the turn as `additionalContext` of
 the kind `application`. Codex gives it to the model as a message of the
 developer and makes no item of it, so no view shows it. Codex leaves out a
 context that is equal to the last one with the same name; the name contains the
@@ -78,6 +86,14 @@ resources. Missing media remains explicitly unavailable; native URLs are not
 interpreted as host filesystem paths. Large tool data, schemas and widget data
 use resource-backed JSON rather than truncation or string conversion. Resource
 reads are bounded by the shared contract and revoked with their stream/reset.
+
+Codex is given an attached picture or sound itself and not the path of its
+file. The conversation therefore shows it, under its name, also when the file is
+gone.
+
+A conversation has at most 8 MiB of native items, counted without the pictures
+and the sound in them. Those have the 64 MiB of the shared contract, in any
+number.
 
 ## Questions, approvals and receipts
 
@@ -141,7 +157,7 @@ runtime's enabled-tool or network policy checks.
 
 ## Confined launches
 
-A launch with `tool-confinement@1` runs Codex in the person's own profile, with
+A launch with `tool-confinement@2` runs Codex in the person's own profile, with
 the sign-in, the providers and the model that the person has set up there. Codex
 renews the sign-in itself, as in any other session, and the package never reads
 it. Only `codex` without options can be confined; the search offers every signed-in
@@ -163,9 +179,20 @@ confirm the isolation gives `tool_confinement_capability_missing`. While the
 conversation runs, any other kind of item or request ends it with
 `tool_confinement_violated`.
 
-Codex stores nothing of an ephemeral thread in the profile. Its database, its log
-and its temporary files go to the host's conversation directory, and the person's
-own telemetry is switched off. Codex asks nobody but the person's provider. In the
+Codex stores nothing of an ephemeral thread, neither in the profile nor elsewhere.
+The relay therefore records the conversation in `conversation.jsonl` in the host's
+conversation directory: the person's messages with their notes, pictures and sound,
+the answers, and the calls of the host's tools with their results, as items of the
+Responses API. A message is in it from the moment in which Codex puts it into the
+conversation.
+Codex's own thinking is not among them. When the host goes on with this
+conversation, the relay gives these items to the new thread with
+`thread/inject_items` before the first turn, which carries out nothing. Without
+the file the launch is refused with `conversation_unavailable`. A conversation
+that cannot be recorded ends the program.
+
+Codex's database, its log and its temporary files go to the host's run directory,
+and the person's own telemetry is switched off. Codex asks nobody but the person's provider. In the
 profile it writes the identifier of its installation and the log of its sandbox,
 which hold nothing of the conversation.
 
