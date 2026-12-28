@@ -154,10 +154,6 @@ int backend()
                 if (scenario == "account") event("account/updated", {
                     {"authMode", QJsonValue::Null}, {"planType", QJsonValue::Null}, {"reason", QJsonValue::Null}});
                 else
-                if (scenario == "capacity") event("item/started", {{"threadId", thread_id}, {"turnId", "turn-live"},
-                    {"item", QJsonObject{{"id", "large-native-item"}, {"type", "agentMessage"},
-                        {"text", QString(9 * 1024 * 1024, 'x')}, {"phase", "commentary"}}}});
-                else
                 if (scenario == "projection") event("item/agentMessage/delta", {{"threadId", thread_id},
                     {"turnId", "turn-live"}, {"itemId", "outside-retained-history"}, {"delta", "native continuation"}});
                 // The native answer was consumed, but its resolution has not

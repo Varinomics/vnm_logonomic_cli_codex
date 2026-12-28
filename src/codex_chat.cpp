@@ -5,6 +5,7 @@
 
 #include <logonomic_cli_addon/ids.h>
 #include <logonomic_cli_addon/json_utilities.h>
+#include <logonomic_cli_addon/session_chat.h>
 #include <logonomic_cli_addon/session_chat_channel.h>
 
 #include <QCryptographicHash>
@@ -24,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <utility>
 
 namespace codex {
@@ -36,6 +38,61 @@ using State = addon::Session_chat_record_state;
 using Mutation = addon::Session_chat_mutation_result;
 using Disposition = addon::Session_chat_disposition;
 
+// A resource is measured in raw bytes. Its data URL, name and other resources
+// in the conversation do not contribute to this limit.
+constexpr qint64 k_resource_bytes = addon::k_max_session_chat_resource_bytes;
+
+const char* read_media_file(QFile& file, QByteArray& bytes)
+{
+    if (!QFileInfo(file).isAbsolute() || !file.open(QIODevice::ReadOnly)) {
+        return "native_input_file_unavailable";
+    }
+    const auto size = file.size();
+    if (size < 0) {
+        return "native_input_file_unavailable";
+    }
+    if (size > k_resource_bytes) {
+        return addon::reason::k_payload_too_large;
+    }
+    // Detect a file growing during the read without reserving the entire
+    // resource allowance for every small attachment.
+    bytes = file.read(size + 1);
+    if (file.error() != QFileDevice::NoError) {
+        return "native_input_file_unavailable";
+    }
+    if (bytes.size() > k_resource_bytes) {
+        return addon::reason::k_payload_too_large;
+    }
+    return bytes.size() == size && file.atEnd() ? nullptr : "native_input_file_unavailable";
+}
+
+QJsonObject media_detail(QJsonObject part)
+{
+    if (part.value("data").isString()) {
+        part.remove("data");
+    }
+    for (const auto* name : {"url", "imageUrl", "audioUrl"}) {
+        if (part.value(name).toString().startsWith("data:")) {
+            part.remove(name);
+        }
+    }
+    return part;
+}
+
+QJsonObject tool_result_detail(QJsonObject result)
+{
+    auto content = result.value("content").toArray();
+    for (auto part : content) {
+        if (part.isObject()) {
+            part = media_detail(part.toObject());
+        }
+    }
+    if (!content.isEmpty()) {
+        result.insert("content", content);
+    }
+    return result;
+}
+
 QJsonObject native_object(const addon::Json_value& value)
 {
     return QJsonDocument::fromJson(QByteArray::fromStdString(addon::serialize_json(value))).object();
@@ -45,8 +102,8 @@ addon::Json_value contract_object(const QJsonObject& value)
 {
     const auto bytes = QJsonDocument(value).toJson(QJsonDocument::Compact);
     addon::Json_parse_limits limits;
-    limits.max_bytes = k_chat_native_frame_bytes;
-    limits.max_string_bytes = k_chat_native_frame_bytes;
+    limits.max_bytes        = bytes.size();
+    limits.max_string_bytes = bytes.size();
     return addon::parse_json(std::string_view(bytes.constData(), bytes.size()), limits, nullptr)
         .value_or(addon::Json_value::object());
 }
@@ -208,18 +265,14 @@ public:
         });
     }
 
-    bool initialize(const QJsonObject& snapshot)
+    bool initialize()
     {
         std::lock_guard guard(m_mutex);
-        if (channel->closed() || m_bootstrap_failed ||
-            snapshot.value("thread").toObject().value("id").toString().toStdString() != conversation_id) return false;
-        reset(snapshot);
+        if (channel->closed() || !m_available) {
+            return false;
+        }
         opened = true;
-        const auto queued = std::move(m_queued);
-        m_queued.clear();
-        m_queued_bytes = 0;
-        for (const auto& message : queued) apply_event(message);
-        return !channel->closed() && m_available;
+        return true;
     }
 
     addon::Session_chat_open_result result()
@@ -241,18 +294,33 @@ private:
     void fail(const char* reason)
     {
         m_available = false;
+        m_history_items.clear();
+        m_history_requests.clear();
         channel->invalidate(reason);
     }
 
     std::optional<addon::Session_chat_resource> resource(const QByteArray& bytes, const QString& mime)
     {
-        const auto key = identifier("resource:", mime.toUtf8() + '\0' + bytes);
+        QCryptographicHash digest(QCryptographicHash::Sha256);
+        digest.addData(mime.toUtf8() + '\0');
+        digest.addData(bytes);
+        const auto key = "resource:" + digest.result().toHex().toStdString();
         const auto found = m_resources.find(key);
         if (found != m_resources.end()) return found->second;
         // The same content has the same version in every view.
         addon::Session_chat_resource reference{addon::random_nonce_hex(), key,
             mime.toStdString(), static_cast<std::uint64_t>(bytes.size())};
-        if (!channel->add_resource(reference, std::string(bytes.constData(), bytes.size()))) {
+        const auto read = [
+                bytes
+            ](
+                addon::Invocation_context&,
+                std::uint64_t offset,
+                std::uint32_t maximum)
+            {
+                const std::string_view content(bytes.constData(), bytes.size());
+                return std::optional<std::string>(content.substr(static_cast<std::size_t>(offset), maximum));
+            };
+        if (!channel->add_resource(reference, read)) {
             fail("native_resource_capacity");
             return {};
         }
@@ -262,15 +330,13 @@ private:
 
     std::optional<addon::Session_chat_resource> local_resource(const QString& path)
     {
-        if (!QFileInfo(path).isAbsolute()) return {};
         const auto found = m_files.constFind(path);
         if (found != m_files.cend()) return found.value();
         QFile file(path);
-        if (!file.open(QIODevice::ReadOnly) || file.size() < 0 ||
-            static_cast<std::uint64_t>(file.size()) > addon::k_max_session_chat_resource_bytes) return {};
-        const auto bytes = file.read(static_cast<qint64>(addon::k_max_session_chat_resource_bytes) + 1);
-        if (file.error() != QFileDevice::NoError || !file.atEnd() ||
-            static_cast<std::size_t>(bytes.size()) > addon::k_max_session_chat_resource_bytes) return {};
+        QByteArray bytes;
+        if (read_media_file(file, bytes)) {
+            return {};
+        }
         const auto mime = QMimeDatabase{}.mimeTypeForFileNameAndData(path, bytes).name();
         const auto reference = resource(bytes, mime);
         if (reference) m_files.insert(path, *reference);
@@ -318,17 +384,21 @@ private:
         if (content.value("data").isString()) {
             const auto decoded = QByteArray::fromBase64Encoding(content.value("data").toString().toLatin1(),
                 QByteArray::AbortOnBase64DecodingErrors);
-            if (decoded) record.resource = resource(decoded.decoded, content.value("mimeType").toString("application/octet-stream"));
+            if (decoded && decoded.decoded.size() <= k_resource_bytes) {
+                const auto mime = content.value("mimeType").toString("application/octet-stream");
+                record.resource = resource(decoded.decoded, mime);
+            }
         }
         else
         if (const auto media = chat_native_media(content.value("url").toString())) {
             const auto decoded = QByteArray::fromBase64Encoding(media->base64.toLatin1(),
                 QByteArray::AbortOnBase64DecodingErrors);
             record.label = bounded_label(media->name);
-            if (decoded) record.resource = resource(decoded.decoded, media->type);
+            if (decoded && decoded.decoded.size() <= k_resource_bytes) {
+                record.resource = resource(decoded.decoded, media->type);
+            }
         }
-        auto detail = content;
-        detail.remove("data");
+        auto detail = media_detail(content);
         if (record.resource) detail.remove("url");
         if (!record.resource) detail.insert("unavailable_reason", "native_media_unavailable");
         data(record, detail);
@@ -414,10 +484,8 @@ private:
                 auto output = make("result", Kind::TOOL_RESULT);
                 output.tool_call_id = native.value("id").toString().toStdString();
                 // The pictures and the sound of a result follow as blocks of their own.
-                auto text = native;
-                take_chat_native_media(text);
                 data(output, result.isEmpty() ? QJsonObject{{"output", native.value("output")},
-                    {"content", native.value("contentItems")}} : text.value("result").toObject());
+                    {"content", native.value("contentItems")}} : tool_result_detail(result));
                 records.push_back(std::move(output));
                 int index = 0;
                 for (const auto& value : result.value("content").toArray()) {
@@ -472,9 +540,19 @@ private:
             }
         }
         m_records.insert(id, std::move(projected));
-        m_items.insert(id, envelope);
+        // Only a widget can need its native origin again. A media block already
+        // has immutable bytes with the channel.
         if (envelope.value("state") == "complete" && native.value("type") == "mcpToolCall" &&
-            native.value("result").isObject() && !m_widget_loading.contains(id)) schedule_widget(id, native);
+            native.value("result").isObject() && (native.contains("mcpAppUi") || native.contains("mcpAppResourceUri")))
+        {
+            m_widget_origins.insert(id, envelope);
+            if (!m_widget_loading.contains(id)) {
+                schedule_widget(id, native);
+            }
+        }
+        else {
+            m_widget_origins.remove(id);
+        }
     }
 
     request_entry_t project_request(const QJsonObject& native, std::uint64_t revision)
@@ -576,7 +654,7 @@ private:
     {
         ++m_generation;
         channel->reset();
-        m_records.clear(); m_items.clear(); m_order.clear(); m_requests.clear();
+        m_records.clear(); m_widget_origins.clear(); m_order.clear(); m_requests.clear();
         m_resources.clear(); m_files.clear(); m_widgets.clear(); m_widget_loading.clear();
         const auto thread = snapshot.value("thread").toObject();
         m_title = thread.value("name").toString(thread.value("preview").toString());
@@ -584,9 +662,11 @@ private:
         m_input_refusal.clear();
         channel->set_features(native_features());
         set_working(snapshot);
-        for (const auto& item : snapshot.value("items").toArray()) upsert(item.toObject());
-        for (const auto& value : snapshot.value("pending").toArray()) {
-            auto entry = project_request(value.toObject(), ++m_request_revision);
+        for (const auto& item : std::exchange(m_history_items, {})) {
+            upsert(item);
+        }
+        for (const auto& value : std::exchange(m_history_requests, {})) {
+            auto entry = project_request(value, ++m_request_revision);
             const auto key = QString::fromStdString(entry.projected.id);
             m_requests.insert(key, std::move(entry));
         }
@@ -604,21 +684,6 @@ private:
     {
         std::lock_guard guard(m_mutex);
         if (channel->closed()) return;
-        if (!opened) {
-            m_queued_bytes += QJsonDocument(message).toJson(QJsonDocument::Compact).size();
-            if (m_queued.size() >= 4096 || m_queued_bytes > static_cast<qsizetype>(k_chat_native_frame_bytes)) {
-                m_bootstrap_failed = true;
-                fail("native_bootstrap_capacity");
-                return;
-            }
-            m_queued.push_back(message);
-            return;
-        }
-        apply_event(message);
-    }
-
-    void apply_event(const QJsonObject& message)
-    {
         const auto method = message.value("method").toString();
         const auto params = message.value("params").toObject();
         if (params.contains("streamId") && params.value("streamId").toString().toStdString() != channel->stream_id()) return;
@@ -637,9 +702,25 @@ private:
                 qUtf8Printable(value.value("tool").toString()));
             return;
         }
+        // The relay sends the entire snapshot on this socket before the
+        // reset, including on open. A disconnect discards it as a unit.
+        if (method == "historyItem") {
+            m_history_items.push_back(value);
+            return;
+        }
+        if (method == "historyRequest") {
+            m_history_requests.push_back(value);
+            return;
+        }
+        if (method == "reset") {
+            if (value.value("thread").toObject().value("id").toString().toStdString() != conversation_id) {
+                fail("native_stream_unavailable");
+                return;
+            }
+            reset(value);
+            return;
+        }
         if (!m_available) return;
-        if (method == "reset") reset(value);
-        else
         if (method == "item") { upsert(value); publish(); publish_input(); }
         else
         if (method == "turn") set_working(value);
@@ -650,9 +731,8 @@ private:
             m_widget_loading.clear();
             publish();
             if (value.value("status") == "ready") {
-                for (auto item = m_items.cbegin(); item != m_items.cend(); ++item) {
-                    const auto origin = item->value("item").toObject();
-                    if (origin.value("type") == "mcpToolCall" && origin.value("result").isObject()) schedule_widget(item.key(), origin);
+                for (auto item = m_widget_origins.cbegin(); item != m_widget_origins.cend(); ++item) {
+                    schedule_widget(item.key(), item->value("item").toObject());
                 }
             }
         }
@@ -694,14 +774,10 @@ private:
             if (part.kind == addon::Session_chat_input_kind::IMAGE || part.kind == addon::Session_chat_input_kind::AUDIO) {
                 // Codex would keep the path. The host may delete the file after the answer.
                 QFile file(QString::fromStdString(part.path));
-                if (!QFileInfo(file).isAbsolute() || !file.open(QIODevice::ReadOnly)) {
-                    return rejected("native_input_file_unavailable");
+                QByteArray bytes;
+                if (const auto* reason = read_media_file(file, bytes)) {
+                    return rejected(reason);
                 }
-                if (file.size() / 3 * 4 > static_cast<qint64>(k_chat_native_frame_bytes)) {
-                    return rejected(addon::reason::k_payload_too_large);
-                }
-                const auto bytes = file.readAll();
-                if (file.error() != QFileDevice::NoError) return rejected("native_input_file_unavailable");
                 input.push_back(QJsonObject{
                     {"type", part.kind == addon::Session_chat_input_kind::IMAGE ? "image" : "audio"},
                     {"url", chat_native_media_url({QString::fromStdString(part.mime_type), QFileInfo(file).fileName(),
@@ -868,7 +944,11 @@ private:
             if (!stream || !reply.result) return;
             {
                 std::lock_guard guard(stream->m_mutex);
-                if (!stream->m_available || stream->m_generation != generation || !stream->m_items.contains(id)) return;
+                if (!stream->m_available || stream->m_generation != generation ||
+                    !stream->m_widget_origins.contains(id))
+                {
+                    return;
+                }
                 if (origin.value("server") == "codex_apps" && reply.result->value("originCallId") != id) return;
                 for (const auto& value : reply.result->value("contents").toArray()) {
                     const auto content = value.toObject();
@@ -886,7 +966,7 @@ private:
                     else continue;
                     const auto reference = stream->resource(html, mime);
                     if (!reference) return;
-                    const auto envelope = stream->m_items.value(id);
+                    const auto envelope = stream->m_widget_origins.value(id);
                     auto record = stream->block(origin, envelope.value("turnId").toString(), "widget", Kind::WIDGET, "complete");
                     record.tool_call_id = id.toStdString();
                     const auto metadata = content.value("_meta").toObject();
@@ -979,15 +1059,14 @@ private:
 
     std::mutex m_mutex;
     bool m_available = false;
-    bool m_bootstrap_failed = false;
     std::string m_input_refusal;   // why the conversation takes no message; empty while it does
     std::uint64_t m_generation = 0;
     std::uint64_t m_request_revision = 0;
     QString m_title;
-    QList<QJsonObject> m_queued;
-    qsizetype m_queued_bytes = 0;
+    QList<QJsonObject> m_history_items;
+    QList<QJsonObject> m_history_requests;
     QList<QString> m_order;
-    QMap<QString, QJsonObject> m_items;
+    QMap<QString, QJsonObject> m_widget_origins;
     QMap<QString, std::vector<Record>> m_records;
     QMap<QString, request_entry_t> m_requests;
     std::map<std::string, addon::Session_chat_resource> m_resources;
@@ -1099,7 +1178,7 @@ void Chat_provider::handle(addon::Invocation_context& context)
         if (stream->connection->ready(context)) {
             const auto reply = stream->connection->call(context, "open", {{"streamId", QString::fromStdString(request->subscription_id)},
                 {"threadId", QString::fromStdString(request->conversation_id)}});
-            retained = reply.result && stream->initialize(*reply.result) && !context.cancel_requested();
+            retained = reply.result && stream->initialize() && !context.cancel_requested();
         }
         if (retained) context.succeed(addon::encode_session_chat_open_result(stream->result()));
         else {

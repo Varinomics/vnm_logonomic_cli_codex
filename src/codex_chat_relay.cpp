@@ -3,6 +3,7 @@
 
 #include <logonomic_cli_addon/ids.h>
 
+#include <QByteArrayView>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -48,20 +49,32 @@ QByteArray encoded(const QJsonObject& value)
     return QJsonDocument(value).toJson(QJsonDocument::Compact);
 }
 
-struct native_item_t
+struct Native_item
 {
-    QString turn_id;
+    QString     turn_id;
     QJsonObject item;
-    QString state;
-    qsizetype bytes = 0;    // without the media
-    qsizetype media = 0;
+    QString     state;
+};
+
+QJsonObject envelope(const Native_item& entry)
+{
+    return {{"turnId", entry.turn_id}, {"item", entry.item}, {"state", entry.state}};
+}
+
+struct Given_input
+{
+    QJsonObject   parameters;
+    QString       turn;
+    // A turn can end while Codex is still telling us which one took the input.
+    QSet<QString> interrupted_before_receipt;
+    bool          shown = false;
 };
 
 struct thread_entry_t
 {
     QJsonObject metadata;
     QList<QString> order;
-    QHash<QString, native_item_t> items;
+    QHash<QString, Native_item> items;
     QSet<QString> streams;
     bool terminal = false;
     bool releasing = false;
@@ -71,8 +84,6 @@ struct thread_entry_t
     QString turn;               // the one that is running
     bool interrupting = false;  // it is to end before its answer is complete
     QSet<QString> calls;        // of the host's tools: begun in this turn, and their result is not yet with Codex
-    qsizetype bytes = 0;    // of the items without their media
-    qsizetype media = 0;
 };
 
 struct stream_owner_t
@@ -156,19 +167,67 @@ public:
     bool open(const QString& path, bool continues)
     {
         m_file.setFileName(path);
-        if (continues) {
-            if (!m_file.open(QIODevice::ReadOnly)) return false;
-            while (!m_file.atEnd()) {
-                // A relay that was killed can leave a part of a line.
-                const auto item = QJsonDocument::fromJson(m_file.readLine()).object();
-                if (!item.isEmpty()) m_earlier.push_back(item);
-            }
-            m_file.close();
+        if (!continues) {
+            return m_file.open(QIODevice::Append);
         }
-        return m_file.open(QIODevice::Append) && write("\n");
+        if (!m_file.open(QIODevice::ReadWrite | QIODevice::ExistingOnly)) {
+            return false;
+        }
+        QJsonArray    earlier;
+        QSet<QString> calls;
+        bool has_message  = false;
+        bool pending_note = false;
+        while (!m_file.atEnd()) {
+            const auto start = m_file.pos();
+            const auto line  = m_file.readLine();
+            if (line.isEmpty() || m_file.error() != QFileDevice::NoError) {
+                return false;
+            }
+            if (QByteArrayView(line).trimmed().isEmpty()) {
+                continue;
+            }
+            QJsonParseError error;
+            const auto item = QJsonDocument::fromJson(line, &error).object();
+            if (error.error != QJsonParseError::NoError) {
+                // Only an unfinished write at EOF can follow a usable history.
+                // Skipping a complete bad line would change what the model knows.
+                if (!m_file.atEnd() || !unfinished(line, error)) {
+                    return false;
+                }
+                m_torn_at = start;
+                break;
+            }
+            if (!valid_item(item, calls)) {
+                return false;
+            }
+            // add_message writes the host's context immediately before its
+            // input. A complete note cannot be passed to a different turn.
+            const auto role = item.value("type") == "message" ? item.value("role").toString() : QString{};
+            if (pending_note && role != "user" && role != "developer") {
+                return false;
+            }
+            pending_note = role == "developer";
+            has_message |= role == "user";
+            earlier.push_back(item);
+            m_needs_separator = !line.endsWith('\n');
+        }
+        if (!has_message || pending_note || m_file.error() != QFileDevice::NoError) {
+            return false;
+        }
+        m_earlier = std::move(earlier);
+        return true;
     }
 
-    const QJsonArray& earlier() const { return m_earlier; }
+    QJsonArray take_earlier() { return std::exchange(m_earlier, {}); }
+
+    // Keep the source untouched until Codex has accepted its contents.
+    bool resume_writing()
+    {
+        if (m_torn_at && (!m_file.resize(*m_torn_at) || !m_file.seek(*m_torn_at))) {
+            return false;
+        }
+        return !m_needs_separator || write("\n");
+    }
 
     bool add_message(const QJsonObject& turn)
     {
@@ -215,6 +274,68 @@ public:
     }
 
 private:
+    static bool unfinished(const QByteArray& line, const QJsonParseError& error)
+    {
+        if (!line.startsWith('{') || line.endsWith('\n') || error.offset < line.size()) {
+            return false;
+        }
+        return error.error == QJsonParseError::UnterminatedString ||
+            error.error == QJsonParseError::UnterminatedObject ||
+            error.error == QJsonParseError::UnterminatedArray ||
+            (error.error == QJsonParseError::MissingNameSeparator && line.endsWith('"'));
+    }
+
+    static bool valid_parts(const QJsonArray& parts, const QString& role)
+    {
+        for (const auto& value : parts) {
+            const auto part = value.toObject();
+            const auto type = part.value("type");
+            if (type == (role == "assistant" ? "output_text" : "input_text") && part.value("text").isString()) {
+                if ((role == "developer" || role == "user") && part.value("text").toString().isEmpty()) {
+                    return false;
+                }
+                continue;
+            }
+            if ((role == "user" || role == "tool") && type == "input_image" &&
+                codex::chat_native_media(part.value("image_url").toString()))
+            {
+                continue;
+            }
+            if (role == "user" && type == "input_audio" &&
+                codex::chat_native_media(part.value("audio_url").toString()))
+            {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    // A previous launch may have offered different tools. A missing result
+    // means the program ended during a call, which must stay unanswered.
+    static bool valid_item(const QJsonObject& item, QSet<QString>& calls)
+    {
+        const auto type = item.value("type");
+        if (type == "message") {
+            const auto role    = item.value("role").toString();
+            const auto content = item.value("content").toArray();
+            return (role == "user" || role == "developer" || role == "assistant") &&
+                !content.isEmpty() && valid_parts(content, role);
+        }
+        const auto id = item.value("call_id").toString();
+        if (id.isEmpty()) {
+            return false;
+        }
+        if (type == "function_call") {
+            calls.insert(id);
+            return !item.value("name").toString().isEmpty() &&
+                QJsonDocument::fromJson(item.value("arguments").toString().toUtf8()).isObject();
+        }
+        const auto output = item.value("output");
+        return type == "function_call_output" && calls.remove(id) && output.isArray() &&
+            valid_parts(output.toArray(), "tool");
+    }
+
     static QJsonObject part(const char* type, const QString& text) { return {{"type", type}, {"text", text}}; }
 
     // The items of the Responses API have no place for the name of a file.
@@ -230,8 +351,10 @@ private:
     bool add(const QJsonObject& item)         { return write(encoded(item) + '\n');                         }
     bool write(const QByteArray& line)        { return m_file.write(line) == line.size() && m_file.flush(); }
 
-    QFile      m_file;
-    QJsonArray m_earlier;
+    QFile                 m_file;
+    QJsonArray            m_earlier;
+    std::optional<qint64> m_torn_at;
+    bool                  m_needs_separator = false;
 };
 
 /// One stock app-server connection, shared by its stock terminal and rich view.
@@ -317,6 +440,11 @@ public:
         const auto receipt = encoded({{"version", 1}, {"endpoint", address + "/chat"},
             {"nonce", m_launch.value("nonce")}});
         if (registration.write(receipt) != receipt.size() || !registration.commit()) return false;
+        if (!m_refusal.isEmpty()) {
+            // The host gets the refusal from list. There is no thread to start.
+            m_initialized = true;
+            return true;
+        }
         connect(&m_backend, &QProcess::started, this, [this, terminal_arguments] {
             if (m_guard) begin_confined();
             else m_terminal.start(terminal_arguments.front(), terminal_arguments.mid(1));
@@ -339,10 +467,16 @@ private:
         const auto command      = conversation.value("command").toVariant().toStringList();
         const auto tools        = conversation.value("tools").toVariant().toStringList();
         m_thread = conversation.value("thread").toObject();
-        if (command.isEmpty() || tools.isEmpty() || m_thread.isEmpty() ||
-            !m_record.open(conversation.value("record").toString(), conversation.value("continues").toBool()))
-        {
+        if (command.isEmpty() || tools.isEmpty() || m_thread.isEmpty()) {
             return false;
+        }
+        const auto continues = conversation.value("continues").toBool();
+        if (!m_record.open(conversation.value("record").toString(), continues)) {
+            if (!continues) {
+                return false;
+            }
+            m_refusal = addon::reason::k_conversation_unavailable;
+            return true;
         }
         m_guard.emplace(tools);
         m_tools = std::make_unique<codex::Host_tools>(command, tools, environment,
@@ -380,13 +514,20 @@ private:
                 return;
             }
             const auto begin = [this, result] { seed(result, {{}, {}, "thread/start", m_thread, {}, true}); };
-            if (m_record.earlier().isEmpty()) {
+            const auto earlier = m_record.take_earlier();
+            if (earlier.isEmpty()) {
                 begin();
                 return;
             }
             ask("thread/inject_items",
-                {{"threadId", result.value("thread").toObject().value("id")}, {"items", m_record.earlier()}},
-                [begin](const QJsonObject&) { begin(); });
+                {{"threadId", result.value("thread").toObject().value("id")}, {"items", earlier}},
+                [this, begin](const QJsonObject&) {
+                    if (!m_record.resume_writing()) {
+                        m_refusal = addon::reason::k_conversation_unavailable;
+                        return;
+                    }
+                    begin();
+                });
         });
     }
 
@@ -438,14 +579,21 @@ private:
         stop(3);
     }
 
-    void send(QWebSocket* peer, const QJsonObject& value)
+    bool send(QWebSocket* peer, const QJsonObject& value)
     {
-        if (!peer || peer->state() != QAbstractSocket::ConnectedState) return;
-        if (peer->bytesToWrite() > static_cast<qint64>(codex::k_chat_native_frame_bytes)) {
-            peer->close(QWebSocketProtocol::CloseCodeTooMuchData);
-            return;
+        if (!peer || peer->state() != QAbstractSocket::ConnectedState) {
+            return false;
         }
-        peer->sendTextMessage(QString::fromUtf8(encoded(value)));
+        const auto bytes = encoded(value);
+        if (!codex::chat_native_message_fits(bytes)) {
+            peer->close(QWebSocketProtocol::CloseCodeTooMuchData);
+            return false;
+        }
+        if (peer->sendTextMessage(QString::fromUtf8(bytes)) != bytes.size()) {
+            peer->abort();
+            return false;
+        }
+        return true;
     }
 
     void result(QWebSocket* peer, const QJsonValue& id, const QJsonObject& value)
@@ -464,9 +612,7 @@ private:
             if (call.peer) error(call.peer, call.id, addon::reason::k_tool_confinement_violated);
             return;
         }
-        if (m_stopping || m_backend.state() != QProcess::Running ||
-            m_backend.bytesToWrite() > static_cast<qint64>(codex::k_chat_native_frame_bytes))
-        {
+        if (m_stopping || m_backend.state() != QProcess::Running) {
             if (call.peer) error(call.peer, call.id, "native_transport_unavailable");
             stop(3);
             return;
@@ -477,6 +623,11 @@ private:
                 return;
             }
             const auto id = QStringLiteral("logonomic:%1").arg(++m_next_id);
+            if (m_guard && call.method == "turn/start") {
+                const auto client = call.parameters.value("clientUserMessageId").toString();
+                m_given.insert(client, Given_input{std::move(call.parameters), {}, {}});
+                call.parameters = {{"clientUserMessageId", client}};
+            }
             message.insert("id", id);
             m_calls.insert(id, std::move(call));
         }
@@ -490,8 +641,6 @@ private:
             auto* peer = m_server.nextPendingConnection();
             if (!peer) continue;
             peer->setParent(this);
-            peer->setMaxAllowedIncomingFrameSize(codex::k_chat_native_frame_bytes);
-            peer->setMaxAllowedIncomingMessageSize(codex::k_chat_native_frame_bytes);
             const auto request = peer->request();
             const auto path = request.url().path();
             if (m_stopping || request.rawHeader("Authorization") != "Bearer " + m_token ||
@@ -626,7 +775,9 @@ private:
             }
             thread->streams.insert(stream_id);
             m_streams.insert(stream_id, {thread_id, peer});
-            result(peer, id, snapshot(thread_id));
+            if (snapshot(stream_id)) {
+                result(peer, id, {});
+            }
             return;
         }
         const auto owner = m_streams.constFind(stream_id);
@@ -686,27 +837,48 @@ private:
             return;
         }
         native_parameters.insert("threadId", thread_id);
-        if (m_guard && native_method == "turn/start") {
-            m_given.insert(native_parameters.value("clientUserMessageId").toString(), native_parameters);
-        }
         native_call_t call{peer, id, native_method, native_parameters, stream_id, false};
         upstream({{"id", id}, {"method", native_method}, {"params", native_parameters}}, std::move(call));
     }
 
-    QJsonObject snapshot(const QString& thread_id) const
+    bool update(const QString& stream_id, const QString& method, const QJsonObject& value)
     {
-        const auto& thread = m_threads[thread_id];
-        QJsonArray items;
-        for (const auto& id : thread.order) {
-            const auto& item = thread.items[id];
-            items.push_back(QJsonObject{{"turnId", item.turn_id}, {"item", item.item}, {"state", item.state}});
+        const auto owner = m_streams.value(stream_id);
+        return send(owner.peer, {{"method", method}, {"params", QJsonObject{
+            {"streamId", stream_id}, {"value", value}}}});
+    }
+
+    // Keep each item in its own message, as for live changes. The view
+    // replaces the previous history only when it receives the final reset.
+    bool snapshot(const QString& stream_id)
+    {
+        const auto thread_id = m_streams.value(stream_id).thread_id;
+        const auto thread    = m_threads.constFind(thread_id);
+        if (thread == m_threads.cend()) {
+            return false;
         }
-        QJsonArray pending;
+        for (const auto& id : thread->order) {
+            if (!update(stream_id, "historyItem", envelope(thread->items.value(id)))) {
+                return false;
+            }
+        }
         for (const auto& request : m_requests) {
-            if (request.thread_id == thread_id && !request.claimed) pending.push_back(request.request);
+            if (request.thread_id == thread_id && !request.claimed &&
+                !update(stream_id, "historyRequest", request.request))
+            {
+                return false;
+            }
         }
-        return {{"thread", thread.metadata}, {"items", items}, {"pending", pending},
-            {"wholeHistory", thread.whole_history}, {"working", !thread.turn.isEmpty()}};
+        return update(stream_id, "reset", {{"thread", thread->metadata}, {"wholeHistory", thread->whole_history},
+            {"working", !thread->turn.isEmpty()}});
+    }
+
+    void reset_views(const QString& thread_id)
+    {
+        const auto streams = m_threads[thread_id].streams;
+        for (const auto& id : streams) {
+            snapshot(id);
+        }
     }
 
     static void turn_over(thread_entry_t& thread)
@@ -714,6 +886,36 @@ private:
         thread.turn.clear();
         thread.interrupting = false;
         thread.calls.clear();
+    }
+
+    void input_receipt(const QString& client, const QJsonObject& reply)
+    {
+        auto given = m_given.find(client);
+        // A message put into the conversation before its receipt is already recorded.
+        if (given == m_given.end()) {
+            return;
+        }
+        const auto turn = reply.value("result").toObject().value("turn").toObject().value("id").toString();
+        if (reply.contains("error") || (!given->shown && given->interrupted_before_receipt.contains(turn))) {
+            m_given.erase(given);
+            return;
+        }
+        given->turn = turn;
+        given->interrupted_before_receipt.clear();
+    }
+
+    void discard_unshown(const QString& turn)
+    {
+        for (auto it = m_given.begin(); it != m_given.end();) {
+            if (!it->shown && it->turn == turn) {
+                it = m_given.erase(it);
+                continue;
+            }
+            if (!it->shown && it->turn.isEmpty()) {
+                it->interrupted_before_receipt.insert(turn);
+            }
+            ++it;
+        }
     }
 
     // What a tool of the host does cannot be taken back. Codex, and with it the
@@ -730,37 +932,30 @@ private:
     void publish(const QString& thread_id, const QString& method, const QJsonObject& value)
     {
         const auto thread = m_threads.constFind(thread_id);
-        if (thread == m_threads.cend()) return;
-        for (const auto& id : thread->streams) {
-            const auto owner = m_streams.value(id);
-            send(owner.peer, {{"method", method}, {"params", QJsonObject{
-                {"streamId", id}, {"value", value}}}});
+        if (thread == m_threads.cend()) {
+            return;
+        }
+        const auto streams = thread->streams;
+        for (const auto& id : streams) {
+            update(id, method, value);
         }
     }
 
-    bool item(const QString& thread_id, const QString& turn_id, const QJsonObject& value, const QString& state)
+    void item(const QString& thread_id, const QString& turn_id, const QJsonObject& value, const QString& state)
     {
         auto thread = m_threads.find(thread_id);
         const auto id = value.value("id").toString();
-        if (thread == m_threads.end() || !thread->available || id.isEmpty()) return false;
-        auto text = value;
-        const auto media    = codex::take_chat_native_media(text);
-        const auto bytes    = encoded(text).size();
-        const auto previous = thread->items.constFind(id);
-        const auto retained = previous == thread->items.cend() ? native_item_t{} : *previous;
-        if (thread->bytes - retained.bytes + bytes > static_cast<qsizetype>(codex::k_chat_native_state_bytes) ||
-            thread->media - retained.media + media > static_cast<qsizetype>(codex::k_chat_native_media_bytes) ||
-            (previous == thread->items.cend() && thread->items.size() >= static_cast<qsizetype>(codex::k_chat_native_item_limit)))
-        {
-            invalidate(thread_id, "native_history_capacity");
-            return false;
+        if (thread == m_threads.end() || !thread->available || id.isEmpty()) {
+            return;
         }
-        if (previous == thread->items.cend()) thread->order.push_back(id);
-        thread->bytes += bytes - retained.bytes;
-        thread->media += media - retained.media;
-        thread->items.insert(id, {turn_id, value, state, bytes, media});
-        if (!thread->seeding) publish(thread_id, "item", {{"turnId", turn_id}, {"item", value}, {"state", state}});
-        return true;
+        const Native_item entry{turn_id, value, state};
+        if (!thread->items.contains(id)) {
+            thread->order.push_back(id);
+        }
+        thread->items.insert(id, entry);
+        if (!thread->seeding) {
+            publish(thread_id, "item", envelope(entry));
+        }
     }
 
     void seed(const QJsonObject& response, const native_call_t& call)
@@ -777,8 +972,6 @@ private:
         thread.seeding = true;
         thread.items.clear();
         thread.order.clear();
-        thread.bytes = 0;
-        thread.media = 0;
         turn_over(thread);
         const auto turns = metadata.value("turns").toArray();
         const auto page = response.value("initialTurnsPage").toObject();
@@ -803,7 +996,7 @@ private:
             }
         }
         thread.seeding = false;
-        if (thread.available) publish(id, "reset", snapshot(id));
+        reset_views(id);
     }
 
     void native_event(const QJsonObject& message)
@@ -860,7 +1053,12 @@ private:
                 if (const auto failure = turn.value("error").toObject(); m_guard && !failure.isEmpty()) {
                     item(thread_id, turn_id, {{"id", "error:" + turn_id}, {"type", "turnError"}, {"error", failure}}, state);
                 }
-                turn_over(*thread);
+                if (m_guard && status == "interrupted") {
+                    discard_unshown(turn_id);
+                }
+                if (thread->turn == turn_id) {
+                    turn_over(*thread);
+                }
             }
             // A view that learns that the work is over knows how it ended.
             publish(thread_id, "turn", {{"working", !thread->turn.isEmpty()}});
@@ -882,12 +1080,10 @@ private:
                 const auto entry = thread->items.value(id);
                 remove = remove || entry.turn_id == before;
                 if (!remove) continue;
-                thread->bytes -= entry.bytes;
-                thread->media -= entry.media;
                 thread->items.remove(id);
                 thread->order.removeOne(id);
             }
-            publish(thread_id, "reset", snapshot(thread_id));
+            reset_views(thread_id);
             return;
         }
         const auto turn_id = parameters.value("turnId").toString();
@@ -966,18 +1162,16 @@ private:
     void read_backend()
     {
         if (m_violated) return;
+        auto searched = m_input.size();
         m_input += m_backend.readAllStandardOutput();
         for (;;) {
-            const auto end = m_input.indexOf('\n');
-            if (end > static_cast<qsizetype>(codex::k_chat_native_frame_bytes) ||
-                (end < 0 && m_input.size() > static_cast<qsizetype>(codex::k_chat_native_frame_bytes)))
-            {
-                stop(3);
-                return;
-            }
+            const auto end = m_input.indexOf('\n', searched);
             if (end < 0) return;
-            const auto line = m_input.left(end);
-            m_input.remove(0, end + 1);
+            searched = 0;
+            const auto line = end + 1 == m_input.size() ? std::exchange(m_input, {}) : m_input.left(end);
+            if (!m_input.isEmpty()) {
+                m_input.remove(0, end + 1);
+            }
             QJsonParseError failure;
             const auto document = QJsonDocument::fromJson(line, &failure);
             if (failure.error != QJsonParseError::NoError || !document.isObject()) {
@@ -990,6 +1184,12 @@ private:
                 const auto call = m_calls.take(message.value("id").toString());
                 if (call.method.isEmpty()) continue;
                 if (call.answered) {
+                    if (call.method == "thread/inject_items" &&
+                        (message.contains("error") || !message.value("result").isObject()))
+                    {
+                        m_refusal = addon::reason::k_conversation_unavailable;
+                        continue;
+                    }
                     // A sign-in that Codex cannot check or renew now shows with
                     // the first message.
                     if (message.contains("error") && call.method != "account/read") {
@@ -1000,8 +1200,8 @@ private:
                     call.answered(message.value("result").toObject());
                     continue;
                 }
-                if (call.method == "turn/start" && message.contains("error")) {
-                    m_given.remove(call.parameters.value("clientUserMessageId").toString());
+                if (m_guard && call.method == "turn/start") {
+                    input_receipt(call.parameters.value("clientUserMessageId").toString(), message);
                 }
                 if (call.method == "thread/revert" && message.contains("error")) {
                     m_reverts[call.parameters.value("threadId").toString()].removeOne(
@@ -1048,9 +1248,18 @@ private:
                 if (method == "item/completed" && item.value("type") == "agentMessage") {
                     require_recorded(m_record.add_answer(item));
                 }
-                if (method == "item/completed" && item.value("type") == "userMessage") {
-                    const auto given = m_given.take(item.value("clientId").toString());
-                    require_recorded(!given.isEmpty() && m_record.add_message(given));
+                if (item.value("type") == "userMessage") {
+                    const auto client = item.value("clientId").toString();
+                    if (method == "item/started") {
+                        auto given = m_given.find(client);
+                        if (given != m_given.end()) {
+                            given->shown = true;
+                        }
+                    }
+                    if (method == "item/completed") {
+                        const auto given = m_given.take(client);
+                        require_recorded(!given.parameters.isEmpty() && m_record.add_message(given.parameters));
+                    }
                 }
             }
             if (message.contains("id")) {
@@ -1093,9 +1302,7 @@ private:
         thread->streams.clear();
         thread->items.clear();
         thread->order.clear();
-        thread->bytes = 0;
-        thread->media = 0;
-        // Projection limits and account/presentation changes revoke rich
+        // Account and presentation changes revoke rich
         // authority without proving that the native callback was withdrawn.
         // Preserve the terminal's route and the first-response claim until a
         // native resolution, teardown or revert actually retires that request.
@@ -1161,7 +1368,7 @@ private:
     Conversation_record m_record;
     // Messages of the person that Codex has not yet put into the confined
     // conversation. One that it drops with an interrupted turn never gets there.
-    QHash<QString, QJsonObject> m_given;
+    QHash<QString, Given_input> m_given;
     QJsonObject m_thread;
     QString m_refusal;
     QByteArray m_token;

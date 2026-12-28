@@ -88,8 +88,6 @@ struct Chat_connection::Impl
         QTimer startup_deadline;
         startup_deadline.setSingleShot(true);
         transport.setProxy(QNetworkProxy::NoProxy);
-        transport.setMaxAllowedIncomingFrameSize(k_chat_native_frame_bytes);
-        transport.setMaxAllowedIncomingMessageSize(k_chat_native_frame_bytes);
         {
             std::lock_guard guard(mutex);
             if (stopped) return;
@@ -218,7 +216,7 @@ struct Chat_connection::Impl
             if (!peer || peer->state() != QAbstractSocket::ConnectedState) return;
             const auto frame = QJsonDocument(QJsonObject{
                 {"id", id}, {"method", method}, {"params", parameters}}).toJson(QJsonDocument::Compact);
-            if (static_cast<std::size_t>(frame.size()) > k_chat_native_frame_bytes) {
+            if (!chat_native_message_fits(frame)) {
                 Reply_handler callback;
                 {
                     std::lock_guard guard(mutex);

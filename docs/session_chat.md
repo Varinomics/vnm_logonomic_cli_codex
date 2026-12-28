@@ -50,6 +50,8 @@ A confined conversation does not show that Codex has shortened its context.
 
 Native resume snapshots are captured in the same subscription ordering as
 subsequent events. A lazy TUI resume requests a bounded native full-item page.
+The relay sends each item and pending request separately on the private
+connection. The adapter replaces the view only after the final reset arrives.
 The result explicitly distinguishes complete history from a retained window;
 it never claims that a truncated page is the whole conversation. One that begins
 with `thread/start` is complete, although Codex stores it in pages too. Native revert
@@ -74,6 +76,9 @@ has begun: the turn is interrupted when Codex has reported them complete, and
 with that has their results. A call that comes after the request is answered with
 the sentence that nothing was done, and shows as cancelled. Codex drops the
 messages that it had taken into the turn and not yet put into the conversation.
+The relay releases those messages and their attachments when Codex confirms
+the interruption. The receipt identifies which turn took a message, even when
+that receipt arrives after the interruption.
 
 A note of `session-chat-note@2` goes with the turn as `additionalContext` of
 the kind `application`. Codex gives it to the model as a message of the
@@ -91,9 +96,10 @@ Codex is given an attached picture or sound itself and not the path of its
 file. The conversation therefore shows it, under its name, also when the file is
 gone.
 
-A conversation has at most 8 MiB of native items, counted without the pictures
-and the sound in them. Those have the 64 MiB of the shared contract, in any
-number.
+The shared contract allows 64 MiB per resource, measured before base64 encoding.
+The provider rejects a larger attachment before sending the turn. Each picture
+or sound has its own allowance, including in a view opened later. The private
+transport checks each serialized message against Qt's WebSocket message limit.
 
 ## Questions, approvals and receipts
 
@@ -187,9 +193,17 @@ Responses API. A message is in it from the moment in which Codex puts it into th
 conversation.
 Codex's own thinking is not among them. When the host goes on with this
 conversation, the relay gives these items to the new thread with
-`thread/inject_items` before the first turn, which carries out nothing. Without
-the file the launch is refused with `conversation_unavailable`. A conversation
-that cannot be recorded ends the program.
+`thread/inject_items` before the first turn. Past calls are never executed again.
+A call cut off before its result stays unanswered.
+
+An explicit continuation requires a readable history containing a user message.
+Missing or empty history, damaged records and a refusal of `thread/inject_items`
+give the host `conversation_unavailable`. A developer note belongs to its
+following user message. A complete note without that message also requires
+refusal, leaving the file intact. If a write ended partway through the last
+line and the preceding records are usable, the relay restores them and removes
+the unfinished suffix only after Codex accepts them. A conversation that cannot
+be recorded ends the program.
 
 Codex's database, its log and its temporary files go to the host's run directory,
 and the person's own telemetry is switched off. Codex asks nobody but the person's provider. In the
@@ -217,11 +231,18 @@ forms, terminal/rich request arbitration, original-account widget actions,
 opaque resources, final-holder release, cold-resume refusal and terminal exit.
 Response-lifetime cases model both a consumed answer and withdrawal before the
 late answer arrives, require uncertain receipts and unchanged operation replay,
-and verify terminal callbacks after account changes, missing rich history and
-the rich retention limit. Native revert, close and runtime-exit cases verify
+and verify terminal callbacks after account changes and missing rich history.
+Native revert, close and runtime-exit cases verify
 the corresponding retirement. The fixture records callback consumption in its
 own native stand-in; that observation is not exposed as an invented native ACK.
 It replaces the old rollout-file/SQLite chat fixture.
+
+`codex_chat_retention_tests` exercises continuation and refusal, interrupted
+inputs, paged text, attachment limits and resource reads from a second view.
+On Windows it also measures the relay's private memory after repeated
+interruptions discard attachments.
+`codex_chat_restoration_tests` restarts a recorded conversation at the write
+between a note and its message, then verifies the complete pair together.
 
 Stock interactive-runtime qualification uses Logonomic's actual launcher,
 original terminal PTY and sandboxed browser with the packaged provider. Its

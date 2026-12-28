@@ -22,6 +22,11 @@
 #include <QSet>
 #include <QTemporaryDir>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -77,7 +82,9 @@ Json invoke(codex::Chat_provider& provider, std::string operation, Json payload)
     auto task = std::async(std::launch::async, [&] { provider.handle(context); });
     QElapsedTimer timer;
     timer.start();
-    while (task.wait_for(1ms) != std::future_status::ready && timer.elapsed() < 8000) QCoreApplication::processEvents();
+    while (task.wait_for(1ms) != std::future_status::ready && timer.elapsed() < addon::k_session_chat_deadline_ms) {
+        QCoreApplication::processEvents();
+    }
     if (task.wait_for(0ms) != std::future_status::ready) {
         context.cancelled = true;
         task.wait();
@@ -242,7 +249,7 @@ void verify_response_lifetime(const QString& executable, const QStringList& argu
                 terminal_consumed = row.value("nativeCallbackConsumed").toBool();
             }
         }
-        const bool terminal_live = scenario == "account" || scenario == "capacity" || scenario == "projection";
+        const bool terminal_live = scenario == "account" || scenario == "projection";
         require(rich_responses == 1 && rich_consumed == (scenario != "withdraw"),
             "native consumed/withdrawn response ordering or operation replay was not preserved");
         require(terminal_responses == (terminal_live ? 1 : 0) && terminal_consumed == terminal_live,
@@ -450,7 +457,14 @@ public:
             if (timer.elapsed() >= 8000) throw std::runtime_error("the confined conversation did not begin");
             list = addon::decode_session_chat_list_result(invoke(provider, "list",
                 addon::encode_session_chat_list_request({m_target, {}, 32})), nullptr).value();
-            if (list.reason == addon::reason::k_sign_in_required) refusal = list.reason;
+            if (list.reason == addon::reason::k_sign_in_required ||
+                list.reason == addon::reason::k_conversation_unavailable)
+            {
+                refusal = list.reason;
+            }
+            if (relay.state() == QProcess::NotRunning && refusal.empty()) {
+                throw std::runtime_error("the relay exited without reporting a refusal");
+            }
         }
         if (refusal.empty()) m_conversation = list.candidates.front().id;
         return refusal.empty();
@@ -485,7 +499,11 @@ public:
     }
 
 private:
-    std::string next_operation() { return std::string(31, '1') + std::to_string(++m_operations); }
+    std::string next_operation()
+    {
+        const auto suffix = std::to_string(++m_operations);
+        return std::string(32 - suffix.size(), '0') + suffix;
+    }
 
     addon::Session_chat_target m_target;
     std::string                m_conversation;
@@ -498,8 +516,7 @@ bool shows(const View& view, const char* role, const std::string& text)
         [&](const auto& record) { return record.role == role && record.text == text; });
 }
 
-// A conversation may have 8 MiB of text and 64 MiB of attachments. Pictures are
-// attachments, however many they are and whoever gave them, and count once.
+// Each picture is a separate resource, whoever supplied it.
 void verify_pictures(const QString& executable, const QStringList& arguments,
     const QProcessEnvironment& environment, const addon::Session_chat_target& target, const QString& directory)
 {
@@ -721,6 +738,294 @@ void verify_confined_conversations(const std::string& program, const std::filesy
         "nobody has signed in, and the conversation does not say so");
 }
 
+// A history can end between a tool call and its result. The host server
+// records any attempt to execute a call while restoring this conversation.
+const QByteArray k_question = R"({"type":"message","role":"user","content":[{"type":"input_text","text":"Which shelf?"}]})";
+const QByteArray k_call = R"({"type":"function_call","call_id":"call-1","name":"find_parts","arguments":"{}"})";
+
+addon::Prepare_request recorded(
+    const std::string&           program,
+    const std::filesystem::path& root,
+    const QByteArray&            bytes,
+    const char*                  scenario = "restore")
+{
+    auto request = confined_request(program, root, scenario);
+    request.tool_confinement->continue_conversation = true;
+    std::filesystem::create_directories(root / "conversation");
+    std::ofstream record(root / "conversation" / "conversation.jsonl", std::ios::binary);
+    record.write(bytes.constData(), bytes.size());
+    require(record.good(), "the conversation fixture was not written");
+    return request;
+}
+
+void verify_refusal(const addon::Prepare_request& request)
+{
+    Confined_codex codex(request);
+    require(!codex.begins() && codex.refusal == addon::reason::k_conversation_unavailable,
+        "the host was offered a fresh or partial thread instead of conversation_unavailable");
+}
+
+// Make a real record and stop at the flush between the note and its user's
+// message. A previous complete exchange alone cannot make that note usable.
+void verify_note_restoration(const std::string& program, const std::filesystem::path& root)
+{
+    {
+        Confined_codex codex(confined_request(program, root, "nothing"));
+        require(codex.begins(), "the conversation with a note did not begin");
+        auto view = codex.open('7');
+        codex.submit(view, "Thank you");
+        while (!shows(view, "assistant", "You are welcome.")) view.observe(codex.provider);
+        codex.submit(view, "The bicycle", "The order was cancelled.");
+        while (!shows(view, "user", "The bicycle")) view.observe(codex.provider);
+    }
+
+    QFile file(QString::fromStdString(addon::path_to_utf8(root / "conversation" / "conversation.jsonl")));
+    require(file.open(QIODevice::ReadWrite | QIODevice::ExistingOnly), "the note was not recorded");
+    QByteArray text;
+    QJsonArray history;
+    qsizetype after_note = 0;
+    while (!file.atEnd()) {
+        const auto line = file.readLine();
+        text += line;
+        if (line.trimmed().isEmpty()) {
+            continue;
+        }
+        const auto item = QJsonDocument::fromJson(line).object();
+        history.push_back(item);
+        if (item.value("role") == "developer") {
+            after_note = text.size();
+        }
+    }
+    const auto incomplete = text.first(after_note);
+    require(history.size() == 4 &&
+        history.at(0).toObject().value("role") == "user"      &&
+        history.at(1).toObject().value("role") == "assistant" &&
+        history.at(2).toObject().value("role") == "developer" &&
+        history.at(3).toObject().value("role") == "user"      &&
+        incomplete.contains("The order was cancelled.") && text.sliced(after_note).contains("The bicycle"),
+        "the note and its message did not follow the first exchange");
+    require(file.resize(incomplete.size()), "could not interrupt the record after its note");
+    file.close();
+    auto later = confined_request(program, root, "restore");
+    later.tool_confinement->continue_conversation = true;
+    {
+        Confined_codex codex(later);
+        require(!codex.begins() && codex.refusal == addon::reason::k_conversation_unavailable,
+            "a note was restored without its message");
+    }
+    require(file.open(QIODevice::ReadOnly) && file.readAll() == incomplete,
+        "refusing the incomplete input changed its record");
+    file.close();
+    const auto complete = recorded(program, root, text);
+    const auto expected = QJsonDocument(history).toJson(QJsonDocument::Compact).toStdString();
+    require(confined_conversation(complete, "Repeat what was said", expected).empty(),
+        "the complete note and its message did not survive the restart");
+}
+
+void verify_torn_tail(const std::string& program, const std::filesystem::path& root)
+{
+    const auto request = recorded(program, root, "\n" + k_question + "\n" + k_call + "\n{\"type\":\"fun");
+    const QJsonArray history{QJsonDocument::fromJson(k_question).object(), QJsonDocument::fromJson(k_call).object()};
+    const auto expected = QJsonDocument(history).toJson(QJsonDocument::Compact).toStdString();
+    require(confined_conversation(request, "Repeat what was said", expected).empty(),
+        "a partial final write hid the complete records");
+    require(!std::filesystem::exists(root / "work" / "tool-invocation"),
+        "a call without a result was executed during restoration");
+    QFile file(QString::fromStdString(addon::path_to_utf8(root / "conversation" / "conversation.jsonl")));
+    require(file.open(QIODevice::ReadOnly), "the repaired conversation is missing");
+    QJsonArray resumed;
+    while (!file.atEnd()) {
+        const auto line = file.readLine().trimmed();
+        if (line.isEmpty()) continue;
+        const auto item = QJsonDocument::fromJson(line).object();
+        require(!item.isEmpty(), "a torn final write became interior damage on the next append");
+        resumed.push_back(item);
+    }
+    file.close();
+    require(resumed.size() == 4 && resumed.at(0) == history.at(0) && resumed.at(1) == history.at(1),
+        "repair lost the earlier conversation or the new exchange");
+    auto later = confined_request(program, root, "restore");
+    later.tool_confinement->continue_conversation = true;
+    require(confined_conversation(later, "Repeat what was said",
+        QJsonDocument(resumed).toJson(QJsonDocument::Compact).toStdString()).empty(),
+        "the repaired conversation could not be continued again");
+}
+
+std::string picture_file(const std::filesystem::path& root, const char* name, std::uint64_t size)
+{
+    const auto path = addon::path_to_utf8(root / name);
+    QFile file(QString::fromStdString(path));
+    require(file.open(QIODevice::WriteOnly) && file.seek(size - 1) && file.write("!", 1) == 1,
+        "could not create the attachment");
+    return path;
+}
+
+void read_picture(Confined_codex& codex, const View& view, const std::string& label, std::uint64_t size)
+{
+    const auto picture = std::ranges::find(view.records, label, &addon::Session_chat_record::label);
+    require(picture != view.records.end() && picture->resource && picture->resource->byte_length == size,
+        "the accepted picture is missing or has the wrong byte count");
+    const auto& resource = *picture->resource;
+    const auto end = addon::decode_session_chat_read_resource_result(invoke(codex.provider, "read_resource",
+        addon::encode_session_chat_read_resource_request({view.stream, resource.id, resource.version, size - 1, 1})),
+        nullptr);
+    require(end && end->available && end->eof && end->bytes == "!",
+        "the final byte of the accepted picture was lost");
+}
+
+void verify_media(const addon::Prepare_request& request, const std::filesystem::path& root, bool cumulative)
+{
+    Confined_codex codex(request);
+    require(codex.begins(), "the picture conversation did not begin");
+    auto view = codex.open('7');
+    const auto submit = [&](const char* text, const char* name, std::uint64_t size) {
+        const auto file = picture_file(root, name, size);
+        codex.submit(view, text, {}, file);
+        std::filesystem::remove(addon::path_from_utf8(file));
+        while (!shows(view, "user", text)) view.observe(codex.provider);
+        read_picture(codex, view, name, size);
+    };
+    const auto bytes = cumulative ? 60 * 1024 * 1024 : addon::k_max_session_chat_resource_bytes;
+    submit("The floor", "floor plan.png", bytes);
+    if (cumulative) {
+        submit("The ceiling", "ceiling.png", bytes);
+        read_picture(codex, view, "floor plan.png", bytes);
+        auto later = codex.open('8');
+        while (!later.history_complete) later.observe(codex.provider);
+        read_picture(codex, later, "floor plan.png", bytes);
+        read_picture(codex, later, "ceiling.png", bytes);
+    }
+}
+
+void verify_oversize(const addon::Prepare_request& request, const std::filesystem::path& root)
+{
+    Confined_codex codex(request);
+    require(codex.begins(), "the picture conversation did not begin");
+    auto view = codex.open('7');
+    const auto file = picture_file(root, "over.png", addon::k_max_session_chat_resource_bytes + 1);
+    const addon::Session_chat_submit_request submit{view.stream, std::string(32, 'f'),
+        {{addon::Session_chat_input_kind::TEXT, "The whole plan", {}, {}},
+         {addon::Session_chat_input_kind::IMAGE, {}, file, "image/png"}}};
+    const auto reply = mutation(codex.provider, "submit", addon::encode_session_chat_submit_request(submit));
+    require(reply.disposition == addon::Session_chat_disposition::REJECTED &&
+        reply.reason == addon::reason::k_payload_too_large, "a file one byte over the resource limit was dispatched");
+    codex.submit(view, "Thank you");
+    while (!shows(view, "assistant", "You are welcome.")) view.observe(codex.provider);
+    require(!shows(view, "user", "The whole plan"), "the rejected message reached Codex");
+}
+
+void verify_interleaving(const addon::Prepare_request& request)
+{
+    Confined_codex codex(request);
+    require(codex.begins(), "the crossing conversation did not begin");
+    auto view = codex.open('7');
+    codex.submit(view, "The brake disc");
+    while (view.working != true) view.observe(codex.provider);
+    codex.submit(view, "Already on the stand", "The mechanic confirmed it.");
+    codex.submit(view, "Another picture", "Discard with the turn.");
+    require(codex.interrupt(view).disposition == addon::Session_chat_disposition::ACCEPTED,
+        "the first answer was not interrupted");
+    codex.submit(view, "The chain", "Question for the next turn.");
+    while (!shows(view, "user", "The chain")) view.observe(codex.provider);
+    require(shows(view, "user", "Already on the stand") && view.working == true,
+        "the interruption lost an input shown before its receipt or stopped the new turn");
+    QFile file(QString::fromStdString(request.tool_confinement->conversation_directory) + "/conversation.jsonl");
+    require(file.open(QIODevice::ReadOnly), "the conversation was not recorded");
+    const auto history = file.readAll();
+    require(history.contains("The mechanic confirmed it.") && history.contains("Question for the next turn.") &&
+        !history.contains("Discard with the turn."), "the wrong notes survived the interruption");
+}
+
+void verify_large_answer(const addon::Prepare_request& request)
+{
+    Confined_codex codex(request);
+    require(codex.begins(), "the conversation did not begin");
+    auto view = codex.open('7');
+    codex.submit(view, "Read the plan");
+    do {
+        view.observe(codex.provider);
+    }
+    while (view.records.size() < 2 || view.records.back().text.size() < 9 * 1024 * 1024);
+    require(view.records.back().text == std::string(9 * 1024 * 1024, 'x'),
+        "the paged answer lost text");
+}
+
+#ifdef _WIN32
+// A discarded message is deliberately invisible. Measure the relay itself at
+// the same idle barrier, after warming its buffers with the same input.
+void verify_discard(const addon::Prepare_request& request, const std::filesystem::path& root)
+{
+    Confined_codex codex(request);
+    require(codex.begins(), "the interrupted conversation did not begin");
+    auto view = codex.open('7');
+    constexpr auto bytes = 4 * 1024 * 1024;
+    const auto file = picture_file(root, "view.png", bytes);
+    const auto discard = [&] {
+        codex.submit(view, "The bicycle");
+        while (view.working != true) view.observe(codex.provider);
+        codex.submit(view, "Another picture", {}, file);
+        require(codex.interrupt(view).disposition == addon::Session_chat_disposition::ACCEPTED,
+            "the answer containing the picture was not interrupted");
+        while (view.working == true) view.observe(codex.provider);
+        require(!shows(view, "user", "Another picture"), "the joined message was shown");
+    };
+    const auto private_bytes = [&] {
+        const auto process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE,
+            static_cast<DWORD>(codex.relay.processId()));
+        require(process != nullptr, "could not inspect the test relay");
+        PROCESS_MEMORY_COUNTERS_EX usage{};
+        const bool read = GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&usage), sizeof(usage));
+        CloseHandle(process);
+        require(read, "could not measure the test relay");
+        return usage.PrivateUsage;
+    };
+    discard();
+    discard();
+    const auto before = private_bytes();
+    constexpr int turns = 8;
+    for (int i = 0; i < turns; ++i) discard();
+    const auto after = private_bytes();
+    std::cout << "Relay private bytes before and after " << turns << " discarded pictures: "
+        << before << ' ' << after << '\n';
+    require(after < before + turns * bytes, "the relay retained a payload for each interrupted input");
+}
+#endif
+
+bool verify_retention(const std::string& program, const std::filesystem::path& root)
+{
+    bool passed = true;
+    const auto check = [&](const char* name, auto run) {
+        try {
+            run(root / name);
+            std::cout << "Passed " << name << '\n';
+        }
+        catch (const std::exception& error) {
+            std::cerr << name << ": " << error.what() << '\n';
+            passed = false;
+        }
+    };
+    check("blank", [&](const auto& dir) { verify_refusal(recorded(program, dir, "\n \n")); });
+    check("damaged", [&](const auto& dir) {
+        verify_refusal(recorded(program, dir, k_question + "\n{\"type\":\n" + k_call + "\n"));
+    });
+    check("invalid-item", [&](const auto& dir) {
+        verify_refusal(recorded(program, dir, k_question + "\n{\"type\":\"message\"}\n"));
+    });
+    check("injection", [&](const auto& dir) {
+        verify_refusal(recorded(program, dir, k_question + "\n", "refuse-history"));
+    });
+    check("torn-tail", [&](const auto& dir) { verify_torn_tail(program, dir); });
+    check("crossing", [&](const auto& dir) { verify_interleaving(confined_request(program, dir, "crossing")); });
+    check("large-answer", [&](const auto& dir) { verify_large_answer(confined_request(program, dir, "nothing")); });
+#ifdef _WIN32
+    check("discard", [&](const auto& dir) { verify_discard(confined_request(program, dir, "joined"), dir); });
+#endif
+    check("over", [&](const auto& dir) { verify_oversize(confined_request(program, dir, "nothing"), dir); });
+    check("exact", [&](const auto& dir) { verify_media(confined_request(program, dir, "nothing"), dir, false); });
+    check("cumulative", [&](const auto& dir) { verify_media(confined_request(program, dir, "nothing"), dir, true); });
+    return passed;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -729,7 +1034,10 @@ int main(int argc, char** argv)
     QTemporaryDir root;
     QProcess relay;
     try {
-        require(argc == 3 && root.isValid(), "expected actual package directory and fixture native CLI");
+        const bool retention = argc == 4 && QByteArray(argv[3]) == "--retention";
+        const bool restoration = argc == 4 && QByteArray(argv[3]) == "--restoration";
+        require((argc == 3 || retention || restoration) && root.isValid(),
+            "expected actual package directory and fixture native CLI");
         const auto package = std::filesystem::absolute(addon::path_from_utf8(argv[1]));
         const auto helper = package / addon::path_from_utf8(codex::chat_relay_relative_path());
         require(std::filesystem::is_regular_file(helper), "declared native relay is absent from the actual package");
@@ -739,6 +1047,13 @@ int main(int argc, char** argv)
         qputenv("CODEX_FIXTURE_RICH_CHAT", "1");
         qputenv("CODEX_FIXTURE_RICH_LOG", log.toUtf8());
         qputenv("CODEX_FIXTURE_VERSION", "0.172.0-alpha.2");
+        if (retention || restoration) {
+            qputenv("LOGONOMIC_ADDON_PACKAGE_ROOT", QByteArray::fromStdString(addon::path_to_utf8(package)));
+            const auto directory = addon::path_from_utf8(root.path().toStdString());
+            if (retention) return verify_retention(argv[2], directory) ? 0 : 1;
+            verify_note_restoration(argv[2], directory);
+            return 0;
+        }
         addon::Prepare_request launch;
         launch.launcher = {"codex", addon::k_runner_direct, ""};
         launch.launcher_argv = {argv[2]};
@@ -961,7 +1276,7 @@ int main(int argc, char** argv)
             native_environment, target, root.path());
         verify_pictures(QString::fromStdString(addon::path_to_utf8(helper)), arguments,
             native_environment, target, root.path());
-        for (const auto* scenario : {"withdraw", "account", "projection", "capacity", "revert", "close", "runtime"}) {
+        for (const auto* scenario : {"withdraw", "account", "projection", "revert", "close", "runtime"}) {
             verify_response_lifetime(QString::fromStdString(addon::path_to_utf8(helper)), arguments,
                 native_environment, target, root.path(), scenario);
         }
@@ -969,8 +1284,10 @@ int main(int argc, char** argv)
         return 0;
     }
     catch (const std::exception& error) {
-        relay.write("quit\n"); relay.closeWriteChannel();
-        if (!relay.waitForFinished(3000)) { relay.kill(); relay.waitForFinished(2000); }
+        if (relay.state() != QProcess::NotRunning) {
+            relay.write("quit\n"); relay.closeWriteChannel();
+            if (!relay.waitForFinished(3000)) { relay.kill(); relay.waitForFinished(2000); }
+        }
         std::cerr << error.what() << '\n';
         return 1;
     }

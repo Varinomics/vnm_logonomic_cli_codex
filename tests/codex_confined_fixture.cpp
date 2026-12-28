@@ -1,6 +1,7 @@
 #include "codex_confined_fixture.h"
 
 #include <QCoreApplication>
+#include <QFile>
 #include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -56,6 +57,10 @@ int host_server()
         }
         else
         if (method == "tools/call") {
+            if (qEnvironmentVariable("CODEX_FIXTURE_CONFINED") == "restore") {
+                QFile call("tool-invocation");
+                if (!call.open(QIODevice::WriteOnly)) return 4;
+            }
             const auto part = parameters.value("arguments").toObject().value("part").toString();
             answer(request, {{"content", QJsonArray{QJsonObject{
                 {"type", "text"}, {"text", parameters.value("name").toString() + ": " + part + " is on shelf 7"}}}}});
@@ -137,6 +142,10 @@ void turn(const QString& message, const QJsonArray& earlier)
         end_turn(QString::fromUtf8(QJsonDocument(earlier).toJson(QJsonDocument::Compact)));
     }
     else
+    if (message == "Read the plan") {
+        end_turn(QString(9 * 1024 * 1024, 'x'));
+    }
+    else
     if (message == "Use a tool of the host") {
         begin_call(1, "find_parts");
     }
@@ -185,6 +194,7 @@ int confined_codex(const QStringList& arguments, const QString& scenario)
     bool        two_calls  = false;
     bool        first_over = false;
     QJsonObject first_result;
+    QJsonObject interrupt;
     for (std::string line; std::getline(std::cin, line);) {
         const auto message    = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
         const auto method     = message.value("method").toString();
@@ -210,15 +220,41 @@ int confined_codex(const QStringList& arguments, const QString& scenario)
         }
         else
         if (method == "thread/inject_items") {
+            if (scenario == "refuse-history") {
+                output({{"id", message.value("id")}, {"error", QJsonObject{
+                    {"code", -32602}, {"message", "The history was refused."}}}});
+                continue;
+            }
             earlier = parameters.value("items").toArray();
             answer(message, {});
         }
         else
         if (method == "turn/start") {
-            answer(message, {{"turn", QJsonObject{{"id", k_turn}, {"status", "inProgress"}, {"items", QJsonArray{}}}}});
             const auto text = parameters.value("input").toArray().first().toObject().value("text").toString();
+            const auto client = parameters.value("clientUserMessageId");
+            const QJsonObject question{{"id", client}, {"type", "userMessage"}, {"clientId", client},
+                {"content", parameters.value("input")}};
+            if (!interrupt.isEmpty()) {
+                // The next input crossed the notification that the previous turn ended.
+                turn_event("turn/completed", "interrupted");
+                answer(interrupt, {});
+                interrupt = {};
+                const QJsonObject next{{"id", "turn-2"}, {"status", "inProgress"}, {"items", QJsonArray{}}};
+                answer(message, {{"turn", next}});
+                output({{"method", "turn/started"}, {"params", QJsonObject{{"threadId", k_thread}, {"turn", next}}}});
+                output({{"method", "item/completed"}, {"params", QJsonObject{
+                    {"threadId", k_thread}, {"turnId", "turn-2"}, {"item", question}}}});
+                continue;
+            }
+            if (text == "Already on the stand") item_event("item/completed", question);
+            answer(message, {{"turn", QJsonObject{{"id", k_turn}, {"status", "inProgress"}, {"items", QJsonArray{}}}}});
             if (!provider.isEmpty()) {
                 send_to_model(provider, scenario, tools);
+            }
+            else
+            if (text == "Another picture" || text == "Already on the stand") {
+                // Both inputs joined the answer. Only one was shown before the interruption.
+                continue;
             }
             else
             if (text == "And order one") {
@@ -227,8 +263,7 @@ int confined_codex(const QStringList& arguments, const QString& scenario)
             }
             else {
                 turn_event("turn/started", "inProgress");
-                item_event("item/completed", {{"id", "question-1"}, {"type", "userMessage"},
-                    {"clientId", parameters.value("clientUserMessageId")}, {"content", parameters.value("input")}});
+                item_event("item/completed", question);
                 two_calls = text == "Use two tools of the host";
                 if (two_calls) begin_call(1, "find_parts");
                 else turn(text, earlier);
@@ -236,7 +271,11 @@ int confined_codex(const QStringList& arguments, const QString& scenario)
         }
         else
         if (method == "turn/interrupt") {
-            if (first_over) turn_event("turn/completed", "interrupted");
+            if (scenario == "crossing") {
+                interrupt = message;
+                continue;
+            }
+            if (first_over || scenario == "joined") turn_event("turn/completed", "interrupted");
             else end_turn("The model does not know what the first tool has done.");
             answer(message, {});
         }
