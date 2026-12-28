@@ -283,13 +283,19 @@ private:
             return false;
         }
         // Qt points to the start of the character. A streaming decoder
-        // waits for a missing continuation byte but reports an invalid one.
+        // recognizes a lone lead byte but can defer a bad second byte.
         if (error.error == QJsonParseError::IllegalUTF8String && error.offset < line.size()) {
             const auto tail = QByteArrayView(line).sliced(error.offset);
+            if (tail.size() == 1) {
+                QStringDecoder decoder(QStringDecoder::Utf8);
+                const QString text = decoder.decode(tail);
+                return text.isEmpty() && !decoder.hasError();
+            }
+            // After the second byte any remaining continuation bytes can
+            // be 0x80. Check that the character can actually be completed.
             if (tail.size() > 3) return false;
-            QStringDecoder decoder(QStringDecoder::Utf8);
-            const QString text = decoder.decode(tail);
-            return text.isEmpty() && !decoder.hasError();
+            const auto prefix = tail.toByteArray();
+            return (prefix + '\x80').isValidUtf8() || (prefix + "\x80\x80").isValidUtf8();
         }
         // For an escape Qt points just past the backslash or the 'u'.
         if (error.error == QJsonParseError::IllegalEscapeSequence && error.offset <= line.size()) {

@@ -985,6 +985,11 @@ void verify_restoration(const std::string& program, const auto& check)
     check("bad-utf8", [&](const auto& dir) {
         verify_damaged_record(program, dir, cut("\xf0\x9f\x9a\xb2", 1) + '\xff');
     });
+    check("overlong-utf8", [&](const auto& dir) {
+        // No Unicode character starts with these two bytes. A streaming
+        // decoder may defer that check until it has all four.
+        verify_damaged_record(program, dir, cut("\xf0\x9f\x9a\xb2", 1) + '\x80');
+    });
     check("bad-escape", [&](const auto& dir) {
         verify_damaged_record(program, dir, cut("\\u00", 4) + 'g');
     });
