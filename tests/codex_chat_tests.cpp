@@ -822,9 +822,12 @@ void verify_note_restoration(const std::string& program, const std::filesystem::
         "the complete note and its message did not survive the restart");
 }
 
-void verify_torn_tail(const std::string& program, const std::filesystem::path& root)
+void verify_torn_tail(
+    const std::string&           program,
+    const std::filesystem::path& root,
+    const QByteArray&            tail = "{\"type\":\"fun")
 {
-    const auto request = recorded(program, root, "\n" + k_question + "\n" + k_call + "\n{\"type\":\"fun");
+    const auto request = recorded(program, root, "\n" + k_question + "\n" + k_call + '\n' + tail);
     const QJsonArray history{QJsonDocument::fromJson(k_question).object(), QJsonDocument::fromJson(k_call).object()};
     const auto expected = QJsonDocument(history).toJson(QJsonDocument::Compact).toStdString();
     require(confined_conversation(request, "Repeat what was said", expected).empty(),
@@ -849,6 +852,142 @@ void verify_torn_tail(const std::string& program, const std::filesystem::path& r
     require(confined_conversation(later, "Repeat what was said",
         QJsonDocument(resumed).toJson(QJsonDocument::Compact).toStdString()).empty(),
         "the repaired conversation could not be continued again");
+}
+
+QJsonObject recorded_text(const char* role, const QString& text)
+{
+    const QJsonObject part{{"type", "input_text"}, {"text", text}};
+    return {{"type", "message"}, {"role", role}, {"content", QJsonArray{part}}};
+}
+
+void submit_from_two_views(
+    codex::Chat_provider& provider,
+    const View&           first,
+    const View&           second,
+    bool                  same_id,
+    const char*           second_note)
+{
+    using Disposition = addon::Session_chat_disposition;
+    const auto send = [&](const addon::Session_chat_submit_request& request) {
+        return mutation(provider, "submit", addon::encode_session_chat_submit_request(request));
+    };
+    addon::Session_chat_submit_request request{first.stream, std::string(32, '4'),
+        {{addon::Session_chat_input_kind::TEXT, "The front wheel", {}, {}}}, "The hub was replaced."};
+    const auto accepted = send(request);
+    const auto replay   = send(request);
+    require(accepted.disposition == Disposition::ACCEPTED && accepted.receipt &&
+        replay.disposition == Disposition::ACCEPTED && replay.receipt == accepted.receipt,
+        "replaying the first submit lost its receipt");
+    request.inputs.front().text = "The back wheel";
+    request.note                = second_note;
+    require(send(request).disposition == Disposition::REJECTED, "one view used its ID for two messages");
+    request.stream_id = second.stream;
+    if (!same_id) {
+        request.operation_id = std::string(32, '5');
+    }
+    require(send(request).disposition == Disposition::ACCEPTED, "the second view could not submit");
+}
+
+void verify_shared_turn(const std::string& program, const std::filesystem::path& root, bool same_id)
+{
+    using Disposition = addon::Session_chat_disposition;
+    {
+        Confined_codex codex(confined_request(program, root, "joined"));
+        require(codex.begins(), "the conversation did not begin");
+        auto first  = codex.open('7');
+        auto second = codex.open('8');
+        codex.submit(first, "The bicycle");
+        while (!shows(first, "user", "The bicycle")) first.observe(codex.provider);
+        submit_from_two_views(codex.provider, first, second, same_id, "The axle was replaced.");
+        while (!shows(second, "user", "The front wheel")) second.observe(codex.provider);
+        require(codex.interrupt(first).disposition == Disposition::ACCEPTED, "the turn was not interrupted");
+        while (second.working == true) second.observe(codex.provider);
+        require(!shows(second, "user", "The back wheel"), "a discarded input appeared");
+    }
+
+    auto later = confined_request(program, root, "inspect-history");
+    later.tool_confinement->continue_conversation = true;
+    Confined_codex resumed(later);
+    require(resumed.begins(), "the shared conversation did not resume");
+    QFile file(QString::fromStdString(addon::path_to_utf8(root / "work" / "injected.json")));
+    require(file.open(QIODevice::ReadOnly), "the new thread received no history");
+    const QJsonArray expected{
+        recorded_text("user",      "The bicycle"),
+        recorded_text("developer", "The hub was replaced."),
+        recorded_text("user",      "The front wheel"),
+    };
+    require(QJsonDocument::fromJson(file.readAll()).array() == expected,
+        "the resumed thread received the discarded view's message or note");
+}
+
+void verify_damaged_record(
+    const std::string&           program,
+    const std::filesystem::path& root,
+    const QByteArray&            damaged)
+{
+    const auto bytes = k_question + '\n' + damaged;
+    const auto input = recorded(program, root, bytes, "inspect-history");
+    Confined_codex codex(input);
+    const bool refused = !codex.begins() && codex.refusal == addon::reason::k_conversation_unavailable;
+    QFile file(QString::fromStdString(addon::path_to_utf8(root / "conversation" / "conversation.jsonl")));
+    require(!std::filesystem::exists(root / "work" / "injected.json"), "damaged history reached thread/inject_items");
+    require(refused && file.open(QIODevice::ReadOnly) && file.readAll() == bytes,
+        "the relay did not refuse the damaged history with its source intact");
+}
+
+void verify_restoration(const std::string& program, const auto& check)
+{
+    check("unpaired-note", [&](const auto& dir) { verify_note_restoration(program, dir); });
+    check("distinct-ids",  [&](const auto& dir) { verify_shared_turn(program, dir, false); });
+    check("shared-id",     [&](const auto& dir) { verify_shared_turn(program, dir, true); });
+    const auto line = [](const QJsonObject& item) {
+        return QJsonDocument(item).toJson(QJsonDocument::Compact) + '\n';
+    };
+    check("two-notes", [&](const auto& dir) {
+        const auto first  = line(recorded_text("developer", "The hub was replaced."));
+        const auto second = line(recorded_text("developer", "The axle was replaced."));
+        verify_damaged_record(program, dir, first + second + line(recorded_text("user", "The back wheel")));
+    });
+    check("bad-picture", [&](const auto& dir) {
+        const QJsonObject image{{"type", "input_image"}, {"image_url", "data:image/png;base64,YS!wbGFu"}};
+        const QJsonObject item{{"type", "message"}, {"role", "user"}, {"content", QJsonArray{image}}};
+        verify_damaged_record(program, dir, line(item));
+    });
+    check("bad-sound", [&](const auto& dir) {
+        const QJsonObject audio{{"type", "input_audio"}, {"audio_url", "data:audio/wav;base64,WA=!"}};
+        const QJsonObject item{{"type", "message"}, {"role", "user"}, {"content", QJsonArray{audio}}};
+        verify_damaged_record(program, dir, line(item));
+    });
+
+    // Take the bytes from the same serializer as the writer, including a
+    // multibyte character, a newline escape and a control character escape.
+    const auto text  = QString::fromUtf8("Wheel \xf0\x9f\x9a\xb2\n\x1f");
+    const auto whole = line(recorded_text("user", text));
+    const auto cut = [&](const QByteArray& token, qsizetype keep) {
+        const auto start = whole.indexOf(token);
+        require(start >= 0, "Qt did not emit the character to be cut");
+        const auto tail = whole.first(start + keep);
+        QJsonParseError error;
+        require(QJsonDocument::fromJson(tail, &error).isNull(), "the shortened object was still complete");
+        std::cout << "Qt reported " << error.errorString().toStdString() << " at "
+            << error.offset << " of " << tail.size() << " bytes\n";
+        return tail;
+    };
+    check("torn-utf8", [&](const auto& dir) {
+        verify_torn_tail(program, dir, cut("\xf0\x9f\x9a\xb2", 2));
+    });
+    check("torn-backslash", [&](const auto& dir) {
+        verify_torn_tail(program, dir, cut("\\n", 1));
+    });
+    check("torn-unicode", [&](const auto& dir) {
+        verify_torn_tail(program, dir, cut("\\u00", 4));
+    });
+    check("bad-utf8", [&](const auto& dir) {
+        verify_damaged_record(program, dir, cut("\xf0\x9f\x9a\xb2", 1) + '\xff');
+    });
+    check("bad-escape", [&](const auto& dir) {
+        verify_damaged_record(program, dir, cut("\\u00", 4) + 'g');
+    });
 }
 
 std::string picture_file(const std::filesystem::path& root, const char* name, std::uint64_t size)
@@ -991,7 +1130,7 @@ void verify_discard(const addon::Prepare_request& request, const std::filesystem
 }
 #endif
 
-bool verify_retention(const std::string& program, const std::filesystem::path& root)
+bool verify_cases(const std::string& program, const std::filesystem::path& root, bool restoration)
 {
     bool passed = true;
     const auto check = [&](const char* name, auto run) {
@@ -1004,6 +1143,10 @@ bool verify_retention(const std::string& program, const std::filesystem::path& r
             passed = false;
         }
     };
+    if (restoration) {
+        verify_restoration(program, check);
+        return passed;
+    }
     check("blank", [&](const auto& dir) { verify_refusal(recorded(program, dir, "\n \n")); });
     check("damaged", [&](const auto& dir) {
         verify_refusal(recorded(program, dir, k_question + "\n{\"type\":\n" + k_call + "\n"));
@@ -1050,9 +1193,7 @@ int main(int argc, char** argv)
         if (retention || restoration) {
             qputenv("LOGONOMIC_ADDON_PACKAGE_ROOT", QByteArray::fromStdString(addon::path_to_utf8(package)));
             const auto directory = addon::path_from_utf8(root.path().toStdString());
-            if (retention) return verify_retention(argv[2], directory) ? 0 : 1;
-            verify_note_restoration(argv[2], directory);
-            return 0;
+            return verify_cases(argv[2], directory, restoration) ? 0 : 1;
         }
         addon::Prepare_request launch;
         launch.launcher = {"codex", addon::k_runner_direct, ""};
@@ -1186,6 +1327,7 @@ int main(int argc, char** argv)
         invoke(provider, "open", addon::encode_session_chat_open_request({target, later.stream, k_first, true}));
         later.observe(provider);
         require(later.working == true, "a view that opens during a turn does not learn of it");
+        submit_from_two_views(provider, view, later, true, "The hub was replaced.");
         invoke(provider, "close", addon::encode_session_chat_close_request({later.stream}));
         require(std::any_of(view.records.begin(), view.records.end(), [](const auto& record) {
             return record.message_id == "message-stream" && record.text.find("```mermaid\nflowchart TD\nA --> B") != std::string::npos &&
@@ -1241,6 +1383,9 @@ int main(int argc, char** argv)
         QFile log_file(log);
         require(log_file.open(QIODevice::ReadOnly), "native protocol evidence missing");
         int forms = 0, approvals = 0, tool_calls = 0, resumes = 0, final_releases = 0, rejected_inputs = 0;
+        int joined = 0;
+        QSet<QString> clients;
+        QSet<QString> notes;
         bool retained_submit = false;
         QSet<qint64> pids;
         for (const auto& line : log_file.readAll().split('\n')) {
@@ -1252,9 +1397,24 @@ int main(int argc, char** argv)
             resumes += method == "thread/resume";
             tool_calls += method == "mcpServer/tool/call";
             final_releases += method == "thread/unsubscribe" && parameters.value("threadId") == k_first;
-            rejected_inputs += parameters.value("clientUserMessageId").toString() == QString(32, '8');
-            if (method == "turn/start" && parameters.value("clientUserMessageId").toString().toStdString() == submit.operation_id)
-                retained_submit = parameters.value("threadId") == k_first;
+            if (method == "turn/start") {
+                const auto client = parameters.value("clientUserMessageId").toString();
+                const auto text   = parameters.value("input").toArray().first().toObject().value("text").toString();
+                require(!client.isEmpty(), "Codex received an input without a client ID");
+                rejected_inputs += text == "Reject";
+                if (text == "Still first") {
+                    retained_submit = parameters.value("threadId") == k_first;
+                }
+                if (text == "The front wheel" || text == "The back wheel") {
+                    const auto context = parameters.value("additionalContext").toObject();
+                    require(context.size() == 1 &&
+                        context.begin().value().toObject().value("value") == "The hub was replaced.",
+                        "one view's note did not reach Codex");
+                    ++joined;
+                    clients.insert(client);
+                    notes.insert(context.begin().key());
+                }
+            }
             if (row.value("id") == "approval-original") ++approvals;
             if (row.value("id") == "form-original") {
                 ++forms;
@@ -1264,6 +1424,8 @@ int main(int argc, char** argv)
                     "native form response converted typed values to text");
             }
         }
+        require(joined == 2, "a native input was lost or dispatched twice");
+        require(clients.size() == 2 && notes.size() == 2, "two views shared a native client ID or note name");
         require(pids.size() == 1 && resumes == 0 && retained_submit && final_releases == 1 &&
             forms == 1 && approvals == 1 && tool_calls == 1 && rejected_inputs == 1,
             "shared runtime, loaded-only selection, holder release or first-response arbitration failed");

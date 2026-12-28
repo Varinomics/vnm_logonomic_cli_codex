@@ -195,6 +195,7 @@ int confined_codex(const QStringList& arguments, const QString& scenario)
     bool        first_over = false;
     QJsonObject first_result;
     QJsonObject interrupt;
+    QJsonObject delayed;
     for (std::string line; std::getline(std::cin, line);) {
         const auto message    = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
         const auto method     = message.value("method").toString();
@@ -226,6 +227,13 @@ int confined_codex(const QStringList& arguments, const QString& scenario)
                 continue;
             }
             earlier = parameters.value("items").toArray();
+            if (scenario == "inspect-history") {
+                QFile received("injected.json");
+                const auto bytes = QJsonDocument(earlier).toJson(QJsonDocument::Compact);
+                if (!received.open(QIODevice::WriteOnly) || received.write(bytes) != bytes.size()) {
+                    return 4;
+                }
+            }
             answer(message, {});
         }
         else
@@ -250,6 +258,23 @@ int confined_codex(const QStringList& arguments, const QString& scenario)
             answer(message, {{"turn", QJsonObject{{"id", k_turn}, {"status", "inProgress"}, {"items", QJsonArray{}}}}});
             if (!provider.isEmpty()) {
                 send_to_model(provider, scenario, tools);
+            }
+            else
+            if (text == "The front wheel") {
+                // Both views join a running answer. The first message reaches
+                // the model once, after Codex has accepted the second.
+                if (!delayed.isEmpty()) {
+                    return 4;
+                }
+                delayed = question;
+            }
+            else
+            if (text == "The back wheel") {
+                if (delayed.isEmpty()) {
+                    return 4;
+                }
+                item_event("item/completed", delayed);
+                delayed = {};
             }
             else
             if (text == "Another picture" || text == "Already on the stand") {

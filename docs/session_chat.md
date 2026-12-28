@@ -83,8 +83,11 @@ that receipt arrives after the interruption.
 A note of `session-chat-note@2` goes with the turn as `additionalContext` of
 the kind `application`. Codex gives it to the model as a message of the
 developer and makes no item of it, so no view shows it. Codex leaves out a
-context that is equal to the last one with the same name; the name contains the
-operation ID, so an equal note is given again.
+context that is equal to the last one with the same name. The provider gives
+each submitted message its own native client ID and uses it to name its note.
+Two views may use the same operation ID without sharing a message or
+suppressing an equal note. Replaying a submission in the same view returns
+the recorded receipt without sending another message.
 
 Native local media and inline image/audio data are captured as immutable opaque
 resources. Missing media remains explicitly unavailable; native URLs are not
@@ -199,11 +202,13 @@ A call cut off before its result stays unanswered.
 An explicit continuation requires a readable history containing a user message.
 Missing or empty history, damaged records and a refusal of `thread/inject_items`
 give the host `conversation_unavailable`. A developer note belongs to its
-following user message. A complete note without that message also requires
-refusal, leaving the file intact. If a write ended partway through the last
-line and the preceding records are usable, the relay restores them and removes
-the unfinished suffix only after Codex accepts them. A conversation that cannot
-be recorded ends the program.
+following user message. A second note in its place or invalid base64 in a
+picture or sound causes refusal before injection, leaving the file intact.
+If a write ended partway through the last line, even within a UTF-8 character
+or a JSON escape, the relay restores the preceding usable records and removes
+the unfinished suffix only after Codex accepts them. A complete note without
+its user message still requires refusal. A conversation that cannot be recorded
+ends the program.
 
 Codex's database, its log and its temporary files go to the host's run directory,
 and the person's own telemetry is switched off. Codex asks nobody but the person's provider. In the
@@ -227,7 +232,8 @@ and Linux runtime hashes are part of the owning package recipe.
 production preparation and provider adapter against a deterministic native
 app-server/TUI protocol fixture. It covers explicit live selection, original
 conversation retention across terminal navigation, typed streaming blocks,
-forms, terminal/rich request arbitration, original-account widget actions,
+forms, replay and distinct native messages across views, terminal/rich
+request arbitration, original-account widget actions,
 opaque resources, final-holder release, cold-resume refusal and terminal exit.
 Response-lifetime cases model both a consumed answer and withdrawal before the
 late answer arrives, require uncertain receipts and unchanged operation replay,
@@ -241,8 +247,9 @@ It replaces the old rollout-file/SQLite chat fixture.
 inputs, paged text, attachment limits and resource reads from a second view.
 On Windows it also measures the relay's private memory after repeated
 interruptions discard attachments.
-`codex_chat_restoration_tests` restarts a recorded conversation at the write
-between a note and its message, then verifies the complete pair together.
+`codex_chat_restoration_tests` checks note and message pairs across restarts,
+including an interrupted turn shared by two views. It verifies refusal of
+damaged records and recovery after a write ends within a character.
 
 Stock interactive-runtime qualification uses Logonomic's actual launcher,
 original terminal PTY and sandboxed browser with the packaged provider. Its

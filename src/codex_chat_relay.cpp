@@ -2,6 +2,7 @@
 #include "codex_host_tools.h"
 
 #include <logonomic_cli_addon/ids.h>
+#include <logonomic_cli_addon/session_contracts.h>
 
 #include <QByteArrayView>
 #include <QCoreApplication>
@@ -20,11 +21,13 @@
 #include <QProcessEnvironment>
 #include <QSaveFile>
 #include <QSet>
+#include <QStringDecoder>
 #include <QTimer>
 #include <QWebSocket>
 #include <QWebSocketServer>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -203,7 +206,7 @@ public:
             // add_message writes the host's context immediately before its
             // input. A complete note cannot be passed to a different turn.
             const auto role = item.value("type") == "message" ? item.value("role").toString() : QString{};
-            if (pending_note && role != "user" && role != "developer") {
+            if (pending_note && role != "user") {
                 return false;
             }
             pending_note = role == "developer";
@@ -276,13 +279,38 @@ public:
 private:
     static bool unfinished(const QByteArray& line, const QJsonParseError& error)
     {
-        if (!line.startsWith('{') || line.endsWith('\n') || error.offset < line.size()) {
+        if (!line.startsWith('{') || line.endsWith('\n') || error.offset < 0) {
+            return false;
+        }
+        // Qt points to the start of the character. A streaming decoder
+        // waits for a missing continuation byte but reports an invalid one.
+        if (error.error == QJsonParseError::IllegalUTF8String && error.offset < line.size()) {
+            const auto tail = QByteArrayView(line).sliced(error.offset);
+            if (tail.size() > 3) return false;
+            QStringDecoder decoder(QStringDecoder::Utf8);
+            const QString text = decoder.decode(tail);
+            return text.isEmpty() && !decoder.hasError();
+        }
+        // For an escape Qt points just past the backslash or the 'u'.
+        if (error.error == QJsonParseError::IllegalEscapeSequence && error.offset <= line.size()) {
+            const auto tail = QByteArrayView(line).sliced(error.offset);
+            if (tail.isEmpty() && line.endsWith('\\')) return true;
+            return QByteArrayView(line).first(error.offset).endsWith("\\u") && tail.size() < 4 &&
+                std::ranges::all_of(tail, [](unsigned char digit) { return std::isxdigit(digit); });
+        }
+        if (error.offset < line.size()) {
             return false;
         }
         return error.error == QJsonParseError::UnterminatedString ||
             error.error == QJsonParseError::UnterminatedObject ||
             error.error == QJsonParseError::UnterminatedArray ||
             (error.error == QJsonParseError::MissingNameSeparator && line.endsWith('"'));
+    }
+
+    static bool valid_media(const QJsonValue& url)
+    {
+        const auto media = codex::chat_native_media(url.toString());
+        return media && addon::decode_base64(media->base64.toLatin1());
     }
 
     static bool valid_parts(const QJsonArray& parts, const QString& role)
@@ -296,14 +324,10 @@ private:
                 }
                 continue;
             }
-            if ((role == "user" || role == "tool") && type == "input_image" &&
-                codex::chat_native_media(part.value("image_url").toString()))
-            {
+            if ((role == "user" || role == "tool") && type == "input_image" && valid_media(part.value("image_url"))) {
                 continue;
             }
-            if (role == "user" && type == "input_audio" &&
-                codex::chat_native_media(part.value("audio_url").toString()))
-            {
+            if (role == "user" && type == "input_audio" && valid_media(part.value("audio_url"))) {
                 continue;
             }
             return false;

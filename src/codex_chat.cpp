@@ -789,11 +789,14 @@ private:
             std::lock_guard guard(m_mutex);
             if (!m_available) return unavailable();
         }
-        QJsonObject parameters{{"input", input}, {"clientUserMessageId", QString::fromStdString(request.operation_id)}};
+        // The SDK handles replays within one view. Codex needs a distinct
+        // message ID and note name across all the views of this thread.
+        const auto client = QString::fromStdString(addon::random_nonce_hex());
+        QJsonObject parameters{{"input", input}, {"clientUserMessageId", client}};
         if (!request.note.empty()) {
             // Codex leaves out a text it had already under the same name.
             parameters.insert("additionalContext", QJsonObject{
-                {"host_note_" + QString::fromStdString(request.operation_id), QJsonObject{
+                {"host_note_" + client, QJsonObject{
                     {"value", QString::fromStdString(request.note)}, {"kind", "application"}}}});
         }
         // Codex gives the input to a running turn or starts one. Only it knows
