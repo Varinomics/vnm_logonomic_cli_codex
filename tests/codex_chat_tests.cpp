@@ -113,13 +113,13 @@ void terminal_line(QProcess& relay, const QByteArray& expected)
 struct View
 {
     std::string stream;
-    std::string cursor;
-    std::vector<addon::Session_chat_record> records;
-    std::map<std::string, addon::Session_chat_pending_request> requests;
-    std::string input_reason;
+    std::string cursor{};
+    std::vector<addon::Session_chat_record> records{};
+    std::map<std::string, addon::Session_chat_pending_request> requests{};
+    std::string input_reason{};
     bool history_complete = false;
-    std::optional<addon::Session_chat_history_coverage> history_coverage;
-    std::optional<bool> working;
+    std::optional<addon::Session_chat_history_coverage> history_coverage{};
+    std::optional<bool> working{};
 
     void observe(codex::Chat_provider& provider)
     {

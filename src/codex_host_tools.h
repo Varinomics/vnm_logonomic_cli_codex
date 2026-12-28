@@ -9,8 +9,8 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QtTypes>
 
-#include <cstdint>
 #include <functional>
 
 class QProcessEnvironment;
@@ -53,8 +53,8 @@ private:
     std::function<void(const QJsonArray&)>     m_ready;
     QProcess                                   m_server;
     QByteArray                                 m_input;
-    QHash<std::int64_t, Reply_handler>         m_waiting;
-    std::int64_t                               m_last_id = 0;
+    QHash<qint64, Reply_handler>               m_waiting;
+    qint64                                     m_last_id = 0;
 };
 
 } // namespace codex
